@@ -28,17 +28,20 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Resolve image reference
-        id: image
+      - name: Resolve image reference and platforms
+        id: params
         shell: bash
+        env:
+          REQUESTED_PLATFORMS: ${{ inputs.platforms }}
         run: |
-          echo "ref=ghcr.io/${GITHUB_REPOSITORY,,}/pi-runner" >> "$GITHUB_OUTPUT"
+          echo "image=ghcr.io/${GITHUB_REPOSITORY,,}/pi-runner" >> "$GITHUB_OUTPUT"
+          echo "platforms=${REQUESTED_PLATFORMS:-linux/amd64}" >> "$GITHUB_OUTPUT"
 
       - name: Docker metadata
         id: meta
         uses: docker/metadata-action@v5
         with:
-          images: ${{ steps.image.outputs.ref }}
+          images: ${{ steps.params.outputs.image }}
           tags: |
             type=ref,event=branch
             type=semver,pattern={{version}}
@@ -47,7 +50,7 @@ jobs:
             type=raw,value=latest,enable={{is_default_branch}}
 
       - name: Set up QEMU
-        if: contains(inputs.platforms || 'linux/amd64', 'arm64')
+        if: contains(steps.params.outputs.platforms, 'arm64')
         uses: docker/setup-qemu-action@v3
 
       - name: Set up Buildx
@@ -65,7 +68,7 @@ jobs:
         with:
           context: runners/pi
           file: runners/pi/Dockerfile
-          platforms: ${{ inputs.platforms || 'linux/amd64' }}
+          platforms: ${{ steps.params.outputs.platforms }}
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
