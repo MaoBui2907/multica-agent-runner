@@ -1,0 +1,76 @@
+# Sample k3s manifest for the private pi-runner image.
+#
+# This is a reference manifest only: it is NOT applied by CI.
+# Create the Secrets out-of-band first, see deploy/k8s/README.md.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: multica
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: multica-pi-runner
+  namespace: multica
+  labels:
+    app.kubernetes.io/name: multica-pi-runner
+spec:
+  replicas: 1
+  # The daemon keeps session identity; never run two replicas side by side.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: multica-pi-runner
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: multica-pi-runner
+    spec:
+      imagePullSecrets:
+        - name: ghcr-pull
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+      containers:
+        - name: pi-runner
+          # For production pin a sha-<short7> or vX.Y.Z tag instead of latest.
+          image: ghcr.io/maobui2907/multica-agent-runner/pi:latest
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: MULTICA_SERVER_URL
+              valueFrom:
+                secretKeyRef:
+                  name: multica-runner
+                  key: MULTICA_SERVER_URL
+            - name: MULTICA_WORKSPACE_SLUG
+              valueFrom:
+                secretKeyRef:
+                  name: multica-runner
+                  key: MULTICA_WORKSPACE_SLUG
+          # PAT stays a file (entrypoint reads /run/secrets/multica-pat),
+          # never an env var.
+          volumeMounts:
+            - name: multica-pat
+              mountPath: /run/secrets
+              readOnly: true
+          resources:
+            requests:
+              cpu: 250m
+              memory: 512Mi
+            limits:
+              cpu: "2"
+              memory: 4Gi
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+      # No volume over /home/agent: the image installs multica/pi there,
+      # an emptyDir would hide them.
+      volumes:
+        - name: multica-pat
+          secret:
+            secretName: multica-pat
+            defaultMode: 0440
