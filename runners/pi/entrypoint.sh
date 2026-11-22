@@ -4,25 +4,58 @@ set -euo pipefail
 : "${MULTICA_SERVER_URL:?MULTICA_SERVER_URL is required}"
 : "${MULTICA_WORKSPACE_SLUG:?MULTICA_WORKSPACE_SLUG is required}"
 
-echo "[entrypoint] multica=$(multica version 2>/dev/null || echo unknown)"
-echo "[entrypoint] pi=$(pi --version 2>/dev/null || echo MISSING)"
+PAT_FILE=/run/secrets/git/multica-pat
+GH_TOKEN_FILE=/run/secrets/git/github-token
+WS_ROOT="${MULTICA_WORKSPACES_ROOT:-/home/agent/workspaces}"
 
-# pi bắt buộc phải có, nếu không daemon từ chối start
-command -v pi >/dev/null || { echo "[entrypoint] FATAL: pi not on PATH"; exit 1; }
+log() { echo "[entrypoint] $*"; }
+die() { echo "[entrypoint] FATAL: $*" >&2; exit 1; }
 
-# Login bằng PAT. Re-login cùng token là vô hại (không tạo PAT mới).
-if [[ -f /run/secrets/multica-pat ]]; then
-  echo "[entrypoint] logging in with PAT"
-  multica --server-url "$MULTICA_SERVER_URL" login --token < /run/secrets/multica-pat
+# ── 0. Tiền kiểm ────────────────────────────────────────────
+log "multica=$(multica version 2>/dev/null || echo unknown)"
+log "pi=$(pi --version 2>/dev/null || echo MISSING)"
+
+command -v pi      >/dev/null || die "pi not on PATH (daemon sẽ từ chối start)"
+command -v git     >/dev/null || die "git not on PATH"
+command -v multica >/dev/null || die "multica CLI not on PATH"
+
+mkdir -p "$HOME/.multica" "$HOME/.pi" "$WS_ROOT"
+
+# ── 1. Multica login (idempotent: re-login cùng PAT là vô hại) ──
+if [ -r "$PAT_FILE" ]; then
+  log "logging in with PAT"
+  multica --server-url "$MULTICA_SERVER_URL" login --token < "$PAT_FILE" \
+    || die "multica login failed"
 else
-  echo "[entrypoint] WARN: no PAT mounted, assuming already logged in"
+  log "WARN: no PAT at $PAT_FILE — dùng credential đã cache"
 fi
 
-multica auth status || { echo "[entrypoint] FATAL: auth failed"; exit 1; }
+multica auth status >/dev/null 2>&1 || die "auth failed (kiểm tra PAT / server URL)"
 
-# Chọn workspace (idempotent)
+# ── 2. Chọn workspace ───────────────────────────────────────
 multica workspace switch "$MULTICA_WORKSPACE_SLUG" \
-  || { echo "[entrypoint] FATAL: cannot switch to $MULTICA_WORKSPACE_SLUG"; exit 1; }
+  || die "cannot switch to workspace '$MULTICA_WORKSPACE_SLUG' (multica workspace list)"
 
-echo "[entrypoint] starting daemon"
+# ── 3. Git identity + credential (không cần gh) ─────────────
+if [ -r "$GH_TOKEN_FILE" ] || [ -n "${GITHUB_TOKEN:-}" ]; then
+  git config --global credential.helper /usr/local/bin/git-credential-multica
+  git config --global user.name  "${GIT_AUTHOR_NAME:-multica-agent}"
+  git config --global user.email "${GIT_AUTHOR_EMAIL:-agent@multica.local}"
+  git config --global init.defaultBranch main
+  git config --global --add safe.directory '*'
+  log "git credential helper configured"
+else
+  log "WARN: no GitHub token — agent sẽ không push/PR được"
+fi
+
+# ── 4. In cấu hình để dễ debug ──────────────────────────────
+log "server          = $MULTICA_SERVER_URL"
+log "workspace       = $MULTICA_WORKSPACE_SLUG"
+log "workspaces_root = $WS_ROOT"
+log "max_concurrent  = ${MULTICA_DAEMON_MAX_CONCURRENT_TASKS:-<default 20>}"
+
+# ── 5. Daemon ───────────────────────────────────────────────
+# --foreground     : container runtime quản lifecycle, KHÔNG dùng daemon autostart
+# --no-auto-update : không ghi đè binary trong container; nâng cấp = đổi image tag
+log "starting daemon"
 exec multica daemon start --foreground --no-auto-update
