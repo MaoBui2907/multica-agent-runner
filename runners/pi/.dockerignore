@@ -1,4 +1,4 @@
-# Build context is runners/pi (see .github/workflows/build-push-pi-runner.yaml)
+# Build context is runners/pi (see .github/workflows/build-pi-runner.yml)
 .git
 .gitignore
 *.md

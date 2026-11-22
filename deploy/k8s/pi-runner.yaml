@@ -1,22 +1,7 @@
-# Sample k3s deployment for the private pi-runner image.
+# Sample k3s manifest for the private pi-runner image.
 #
-# Create the required Secrets out-of-band first (never commit real values):
-#
-#   kubectl create namespace multica --dry-run=client -o yaml | kubectl apply -f -
-#
-#   kubectl -n multica create secret generic multica-runner \
-#     --from-literal=MULTICA_SERVER_URL=https://multica.example.com \
-#     --from-literal=MULTICA_WORKSPACE_SLUG=my-workspace
-#
-#   kubectl -n multica create secret generic multica-pat \
-#     --from-file=multica-pat=/path/to/pat.txt
-#
-#   kubectl -n multica create secret docker-registry ghcr-pull \
-#     --docker-server=ghcr.io \
-#     --docker-username=<github-user> \
-#     --docker-password=<classic PAT with read:packages>
-#
-# Then: kubectl apply -f deploy/k8s/pi-runner.yaml
+# This is a reference manifest only: it is NOT applied by CI.
+# Create the Secrets out-of-band first, see deploy/k8s/README.md.
 apiVersion: v1
 kind: Namespace
 metadata:
@@ -31,6 +16,9 @@ metadata:
     app.kubernetes.io/name: multica-pi-runner
 spec:
   replicas: 1
+  # The daemon keeps session identity; never run two replicas side by side.
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
       app.kubernetes.io/name: multica-pi-runner
@@ -48,12 +36,22 @@ spec:
         fsGroup: 1000
       containers:
         - name: pi-runner
-          # Pin a semver or sha-<short> tag for production; see docs/ghcr-pi-runner.md
-          image: ghcr.io/maobui2907/multica-agent-runner/pi-runner:latest
-          imagePullPolicy: Always
-          envFrom:
-            - secretRef:
-                name: multica-runner
+          # For production pin a sha-<short7> or vX.Y.Z tag instead of latest.
+          image: ghcr.io/maobui2907/multica-agent-runner/pi:latest
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: MULTICA_SERVER_URL
+              valueFrom:
+                secretKeyRef:
+                  name: multica-runner
+                  key: MULTICA_SERVER_URL
+            - name: MULTICA_WORKSPACE_SLUG
+              valueFrom:
+                secretKeyRef:
+                  name: multica-runner
+                  key: MULTICA_WORKSPACE_SLUG
+          # PAT stays a file (entrypoint reads /run/secrets/multica-pat),
+          # never an env var.
           volumeMounts:
             - name: multica-pat
               mountPath: /run/secrets
@@ -69,11 +67,10 @@ spec:
             allowPrivilegeEscalation: false
             capabilities:
               drop: ["ALL"]
-      # No volume is mounted over /home/agent: the image installs the
-      # multica/pi binaries there, so an emptyDir would hide them.
+      # No volume over /home/agent: the image installs multica/pi there,
+      # an emptyDir would hide them.
       volumes:
         - name: multica-pat
           secret:
             secretName: multica-pat
-            # 0440 so uid/fsGroup 1000 can read the mounted PAT
             defaultMode: 0440

@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       platforms:
-        description: "Target platforms, comma separated (e.g. linux/amd64,linux/arm64)"
+        description: "Target platforms, comma separated"
         required: false
-        default: "linux/amd64"
+        default: "linux/amd64,linux/arm64"
         type: string
 
 permissions:
@@ -17,44 +17,50 @@ permissions:
   packages: write
 
 concurrency:
-  group: build-push-pi-runner-${{ github.ref }}
+  group: build-pi-runner-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   build:
     name: Build and push
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Resolve image reference and platforms
-        id: params
+      - name: Resolve image name
+        shell: bash
+        run: echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/multica-agent-runner/pi" >> "$GITHUB_ENV"
+
+      - name: Resolve platforms
         shell: bash
         env:
           REQUESTED_PLATFORMS: ${{ inputs.platforms }}
-        run: |
-          echo "image=ghcr.io/${GITHUB_REPOSITORY,,}/pi-runner" >> "$GITHUB_OUTPUT"
-          echo "platforms=${REQUESTED_PLATFORMS:-linux/amd64}" >> "$GITHUB_OUTPUT"
+        run: echo "PLATFORMS=${REQUESTED_PLATFORMS:-linux/amd64,linux/arm64}" >> "$GITHUB_ENV"
 
       - name: Docker metadata
         id: meta
         uses: docker/metadata-action@v5
         with:
-          images: ${{ steps.params.outputs.image }}
+          images: ${{ env.IMAGE }}
+          # Release tags must not move "latest"; only main does that (see tags).
+          flavor: |
+            latest=false
           labels: |
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.title=multica pi-runner
             org.opencontainers.image.description=multica CLI + pi coding agent runner
           tags: |
-            type=ref,event=branch
+            type=semver,pattern=v{{version}}
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
-            type=sha,prefix=sha-,format=short
+            type=ref,event=branch,enable=${{ github.event_name == 'push' }}
+            type=raw,value=main,enable=${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' }}
             type=raw,value=latest,enable={{is_default_branch}}
+            type=sha,prefix=sha-,format=short
 
       - name: Set up QEMU
-        if: contains(steps.params.outputs.platforms, 'arm64')
         uses: docker/setup-qemu-action@v3
 
       - name: Set up Buildx
@@ -72,7 +78,7 @@ jobs:
         with:
           context: runners/pi
           file: runners/pi/Dockerfile
-          platforms: ${{ steps.params.outputs.platforms }}
+          platforms: ${{ env.PLATFORMS }}
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
