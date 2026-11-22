@@ -13,7 +13,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
  && rm -rf /var/lib/apt/lists/*
 
 # ── non-root user (UID 1000 khớp fsGroup trong StatefulSet) ─
-RUN useradd -m -u 1000 -s /bin/bash agent
+RUN usermod -l agent -d /home/agent -m -s /bin/bash node \
+ && groupmod -n agent node
 
 USER agent
 ENV HOME=/home/agent
