@@ -14,7 +14,7 @@
 #   kubectl -n multica create secret docker-registry ghcr-pull \
 #     --docker-server=ghcr.io \
 #     --docker-username=<github-user> \
-#     --docker-password=<PAT with read:packages>
+#     --docker-password=<classic PAT with read:packages>
 #
 # Then: kubectl apply -f deploy/k8s/pi-runner.yaml
 apiVersion: v1

@@ -37,13 +37,18 @@ and name (lowercased, required by OCI). Tags come from `docker/metadata-action`:
 in the repo. Package visibility follows the repo: **private** repo → private
 package.
 
-If a build fails with `permission_denied` on push, the package did not yet exist
-for this repository identity; retry once, and if it persists the org must allow
-`GITHUB_TOKEN` to create packages (or link an existing package to the repo).
+The build sets the `org.opencontainers.image.source` label, which makes GHCR link
+the package to this repository on the first push. `GITHUB_TOKEN` may only push to
+a package that is linked to the workflow's repository, so do not remove that
+label. If a push still returns `permission_denied`, the package already exists
+under this namespace but is linked to a different repository; link it once in
+the package settings, then re-run.
 
 ## Pulling on k3s
 
-The image is private, so the cluster needs an image pull secret:
+The image is private, so the cluster needs an image pull secret. Pulling a private
+GHCR package from outside Actions requires a **classic** PAT with `read:packages`
+(fine-grained tokens do not work for GitHub Packages).
 
 ```bash
 kubectl create namespace multica --dry-run=client -o yaml | kubectl apply -f -
@@ -51,7 +56,7 @@ kubectl create namespace multica --dry-run=client -o yaml | kubectl apply -f -
 kubectl -n multica create secret docker-registry ghcr-pull \
   --docker-server=ghcr.io \
   --docker-username=<github-user> \
-  --docker-password=<PAT with read:packages>
+  --docker-password=<classic PAT with read:packages>
 ```
 
 Then reference it in the pod spec (`deploy/k8s/pi-runner.yaml` already does):
