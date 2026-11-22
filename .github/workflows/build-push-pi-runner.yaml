@@ -42,6 +42,10 @@ jobs:
         uses: docker/metadata-action@v5
         with:
           images: ${{ steps.params.outputs.image }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.title=multica pi-runner
+            org.opencontainers.image.description=multica CLI + pi coding agent runner
           tags: |
             type=ref,event=branch
             type=semver,pattern={{version}}
