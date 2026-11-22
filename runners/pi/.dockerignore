@@ -1,0 +1,6 @@
+# Build context is runners/pi (see .github/workflows/build-push-pi-runner.yaml)
+.git
+.gitignore
+*.md
+*.log
+.DS_Store

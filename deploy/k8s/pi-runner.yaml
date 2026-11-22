@@ -1,0 +1,79 @@
+# Sample k3s deployment for the private pi-runner image.
+#
+# Create the required Secrets out-of-band first (never commit real values):
+#
+#   kubectl create namespace multica --dry-run=client -o yaml | kubectl apply -f -
+#
+#   kubectl -n multica create secret generic multica-runner \
+#     --from-literal=MULTICA_SERVER_URL=https://multica.example.com \
+#     --from-literal=MULTICA_WORKSPACE_SLUG=my-workspace
+#
+#   kubectl -n multica create secret generic multica-pat \
+#     --from-file=multica-pat=/path/to/pat.txt
+#
+#   kubectl -n multica create secret docker-registry ghcr-pull \
+#     --docker-server=ghcr.io \
+#     --docker-username=<github-user> \
+#     --docker-password=<PAT with read:packages>
+#
+# Then: kubectl apply -f deploy/k8s/pi-runner.yaml
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: multica
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: multica-pi-runner
+  namespace: multica
+  labels:
+    app.kubernetes.io/name: multica-pi-runner
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: multica-pi-runner
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: multica-pi-runner
+    spec:
+      imagePullSecrets:
+        - name: ghcr-pull
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+      containers:
+        - name: pi-runner
+          # Pin a semver or sha-<short> tag for production; see docs/ghcr-pi-runner.md
+          image: ghcr.io/maobui2907/multica-agent-runner/pi-runner:latest
+          imagePullPolicy: Always
+          envFrom:
+            - secretRef:
+                name: multica-runner
+          volumeMounts:
+            - name: multica-pat
+              mountPath: /run/secrets
+              readOnly: true
+          resources:
+            requests:
+              cpu: 250m
+              memory: 512Mi
+            limits:
+              cpu: "2"
+              memory: 4Gi
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+      # No volume is mounted over /home/agent: the image installs the
+      # multica/pi binaries there, so an emptyDir would hide them.
+      volumes:
+        - name: multica-pat
+          secret:
+            secretName: multica-pat
+            # 0440 so uid/fsGroup 1000 can read the mounted PAT
+            defaultMode: 0440
