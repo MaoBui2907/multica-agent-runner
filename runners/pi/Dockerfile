@@ -42,6 +42,11 @@ RUN set -eux; \
       *) echo "unsupported TARGETARCH: ${TARGETARCH}" >&2; exit 1 ;; \
     esac; \
     curl -fsSL https://pi-bolt.opensec.in/install.sh -o /tmp/pi-bolt-install.sh; \
+    # Install with a throwaway HOME: the installer runs `pi list`, which creates
+    # $HOME/.pi and $HOME/.pi/agent. If HOME pointed at /home/agent those dirs
+    # would be created by root (0755) and uid 1000 could never write
+    # ~/.pi/agent/sessions or ~/.pi/agent/trust.json.lock at runtime (EACCES).
+    mkdir -p /tmp/pi-bolt-install; \
     env PIBOLT_VERSION="${PIBOLT_VERSION}" \
         PIBOLT_VARIANT="${PIBOLT_VARIANT}" \
         PIBOLT_CHANNEL=stable \
@@ -49,15 +54,17 @@ RUN set -eux; \
         PIBOLT_BIN_DIR=/usr/local/bin \
         PIBOLT_EXTENSIONS=no \
         PIBOLT_NO_START=1 \
-        HOME=/home/agent \
+        HOME=/tmp/pi-bolt-install \
         sh /tmp/pi-bolt-install.sh </dev/null; \
-    rm -f /tmp/pi-bolt-install.sh; \
+    rm -rf /tmp/pi-bolt-install /tmp/pi-bolt-install.sh; \
     ln -sfn pi-bolt /usr/local/bin/pi; \
     # Build-time gate: reproduce the failing runtime condition (no usable HOME),
     # so an image without a working `pi` can never be pushed again.
     env -i HOME=/nonexistent PATH=/usr/local/bin:/usr/bin:/bin sh -c \
       'command -v pi && command -v pi-bolt && pi --version && pi-bolt --version'; \
-    pi --version | grep -F "Pi-Bolt 1.3.0"
+    pi --version | grep -F "Pi-Bolt 1.3.0"; \
+    # Defensive: no root-owned ~/.pi may be left behind in the agent's HOME.
+    test ! -e /home/agent/.pi
 
 # ── scripts ────────────────────────────────────────────────
 COPY --chmod=0755 entrypoint.sh            /usr/local/bin/entrypoint.sh

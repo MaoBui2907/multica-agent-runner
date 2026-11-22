@@ -144,6 +144,32 @@ jobs:
               test ! -e /run/secrets/git
             '
 
+      - name: pi must write $HOME/.pi as uid 1000 with real HOME
+        shell: bash
+        run: |
+          IMAGE="${{ env.IMAGE }}@${{ needs.build.outputs.digest }}"
+          docker run --rm --platform "${{ matrix.platform }}" \
+            --user 1000:1000 -e HOME=/home/agent \
+            --entrypoint sh "$IMAGE" -ec '
+              test "$(id -u)" = 1000
+              test -d "$HOME"
+              # Any pre-existing ~/.pi must already belong to uid 1000.
+              if [ -e "$HOME/.pi" ]; then
+                test "$(stat -c %u:%g "$HOME/.pi")" = "1000:1000"
+              fi
+              if [ -e "$HOME/.pi/agent" ]; then
+                test "$(stat -c %u:%g "$HOME/.pi/agent")" = "1000:1000"
+              fi
+              # These are exactly the writes that failed with root-owned ~/.pi.
+              mkdir -p "$HOME/.pi/agent/sessions"
+              touch "$HOME/.pi/agent/trust.json.lock"
+              test "$(stat -c %u "$HOME/.pi/agent")" = 1000
+              test "$(stat -c %u "$HOME/.pi/agent/sessions")" = 1000
+              test "$(stat -c %u "$HOME/.pi/agent/trust.json.lock")" = 1000
+              rm -f "$HOME/.pi/agent/trust.json.lock"
+              pi --version | grep -F "Pi-Bolt"
+            '
+
       - name: pi must survive /home/agent being masked
         if: matrix.platform == 'linux/amd64'
         shell: bash
