@@ -21,6 +21,18 @@ trap cleanup EXIT
 ok()   { printf 'PASS  %s\n' "$*"; }
 bad()  { printf 'FAIL  %s\n' "$*" >&2; FAILS=$((FAILS + 1)); }
 
+# rewrite_ok <dòng-kỳ-vọng> — khẳng định `sed` trong new_case ĐÃ rewrite hằng số.
+# Nếu hằng bị đổi tên hay thụt lề thì `sed` không khớp, bản copy vẫn trỏ đường
+# dẫn thật (/run/secrets/...): trên máy có secret thật (kể cả runner này) test sẽ
+# PASS mà không kiểm gì, và tệ hơn là đọc PAT thật của host. Dừng ngay tại đây.
+rewrite_ok() {
+  if ! grep -qxF -- "$1" "$CASE_DIR/entrypoint.sh"; then
+    bad "rewrite '$1' thất bại — bản copy vẫn trỏ đường dẫn thật của host, dừng test để không đọc secret thật"
+    echo "RESULT: FAIL (entrypoint copy chưa được rewrite — không chạy case nào trên đường dẫn thật)" >&2
+    exit 1
+  fi
+}
+
 # ── stub PATH (chỉ argv, không network, không ghi ra ngoài temp) ──
 STUB_BIN="$TEST_ROOT/bin"
 mkdir -p "$STUB_BIN"
@@ -89,6 +101,11 @@ new_case() {
     -e "s|^WS_ROOT=.*|WS_ROOT=$CASE_DIR/ws|" \
     "$ENTRYPOINT" > "$CASE_DIR/entrypoint.sh"
   chmod +x "$CASE_DIR/entrypoint.sh"
+  # Bắt buộc: ba hằng số đường dẫn phải thực sự trỏ vào temp trước khi chạy case.
+  rewrite_ok "PAT_FILE=$CASE_DIR/multica-pat"
+  rewrite_ok "GH_TOKEN_FILE=$CASE_DIR/github-token"
+  rewrite_ok "WS_ROOT=$CASE_DIR/ws"
+  ok "$1: rewrite 3 hằng số đường dẫn (PAT_FILE, GH_TOKEN_FILE, WS_ROOT) → temp"
 }
 
 # run_case [ENV=VAL ...] — chạy entrypoint trong env rỗng (env -i).

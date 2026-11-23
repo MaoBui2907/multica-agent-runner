@@ -30,13 +30,17 @@ jobs:
         uses: actions/checkout@v4
 
       # Thuần bash + stub, không cần build image: bắt lỗi "container chỉ start
-      # được khi có thêm biến phụ thuộc môi trường" trước khi tốn 30 phút build.
+      # được khi có thêm biến phụ thuộc môi trường". Job `build` có
+      # `needs: entrypoint-contract`, nên contract fail là KHÔNG build/push image
+      # (cả khi release bằng tag `v*`).
       - name: Behaviour test — start cần đúng MULTICA_SERVER_URL + PAT
         shell: bash
         run: bash runners/pi/tests/entrypoint_test.sh
 
   build:
     name: Build and push
+    # Gate thật: contract chưa PASS thì không build/push image nào.
+    needs: entrypoint-contract
     runs-on: ubuntu-latest
     timeout-minutes: 30
     outputs:

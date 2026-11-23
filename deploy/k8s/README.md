@@ -161,5 +161,8 @@ kubeconform -strict -summary deploy/k8s/pi-runner.yaml
 ```
 
 The `entrypoint-contract` job in `build-pi-runner.yml` runs the same test on
-every push, so a change that silently re-introduces a required startup
-dependency fails CI before an image is built.
+every push to `main`, on a `v*` tag, and on `workflow_dispatch` — a push to a
+feature branch does not start the workflow. The `build` job declares
+`needs: entrypoint-contract`, so a change that silently re-introduces a
+required startup dependency fails CI before any image is built or pushed,
+release tags included.
