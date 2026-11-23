@@ -158,6 +158,21 @@ check "brake killed the build process group"           "! kill -0 $BUILD_PID 2>/
 check "brake left the non-build process group alive"   "kill -0 $AGENT_PID 2>/dev/null"
 kill -KILL $AGENT_PID 2>/dev/null
 
+# stale pid file whose PID is not a group leader any more -> must not be killed
+printf '%s\n' 900000 >"$FAKECG/memory.current"
+: >"$WORK/brake.log"
+sleep 30 & unrelated=$!
+# a plain background child inherits the shell's pgid, so pgid != pid: exactly
+# the stale-pid-file case where killing -PID would hit someone else
+echo "$unrelated" >"$WORK/slots3/slot.1.pid"
+PI_MEM_BRAKE_CG=$FAKECG PI_MEM_BRAKE_PCT=85 PI_MEM_BRAKE_INTERVAL=1 \
+PI_MEM_BRAKE_HOLD_SECS=2 PI_MEM_BRAKE_COOLDOWN=1 PI_MEM_BRAKE_TERM_GRACE=1 \
+PI_BUILD_SLOT_DIR=$WORK/slots3 PI_MEM_BRAKE_LOG=$WORK/brake.log \
+timeout 8 "$BRAKE" >/dev/null 2>&1
+check "brake refuses a pid that is not a group leader (PID-reuse guard)" \
+      "grep -q 'action=skip-reused-pid' $WORK/brake.log && kill -0 $unrelated 2>/dev/null"
+kill -KILL $unrelated 2>/dev/null
+
 # below threshold -> no kill
 printf '%s\n' 500000 >"$FAKECG/memory.current"
 setsid sleep 30 & BUILD_PID=$!

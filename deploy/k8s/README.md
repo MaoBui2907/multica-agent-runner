@@ -248,6 +248,8 @@ Honest limits — do not read this as "heavy parallel builds are impossible now"
   step inside a task can still be large (memory-brake is the safety net);
 - `PI_BUILD_SLOTS=0` disables it (no image rebuild) — use as a quick rollback of
   the gate alone if it starves legitimate work;
+- the brake only kills a recorded PID whose process group still belongs to it
+  (a stale pid file cannot redirect it at an unrelated process);
 - the brake kills the current builds when the pod is already near the ceiling;
   that is data loss for those tasks (they see a killed build), which is why it is
   a last resort below `memory.max` rather than the primary control.
@@ -257,7 +259,7 @@ actually caps peak concurrency (and runs as a build step in the image, so an
 image whose gate does not cap cannot be published):
 
 ```bash
-bash runners/pi/test-build-gate.sh   # 25 assertions: cap at 1/2/3 slots, pass-through,
+bash runners/pi/test-build-gate.sh   # 26 assertions: cap at 1/2/3 slots, pass-through,
                                     # timeout exit 75, exit-code propagation, brake kills only builds
 ```
 

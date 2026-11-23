@@ -64,6 +64,15 @@ while :; do
     [ -e "$pidfile" ] || continue
     pid=$(head -n1 "$pidfile" 2>/dev/null | tr -dc '0-9')
     [ -n "$pid" ] || continue
+    # PID-reuse guard: only kill when $pid is still a process-group leader
+    # (build-gate starts every build with setsid, so pgid == pid). A recycled
+    # PID would have some other pgid, and killing -PID would then take an
+    # unrelated group with it.
+    pgid=$(awk '{print $5}' "/proc/$pid/stat" 2>/dev/null)
+    if [ "$pgid" != "$pid" ]; then
+      log "action=skip-reused-pid pid=$pid pgid=${pgid:-gone} file=$pidfile"
+      continue
+    fi
     kill -TERM "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null
     killed="$killed $pid"
     victims=$((victims + 1))
