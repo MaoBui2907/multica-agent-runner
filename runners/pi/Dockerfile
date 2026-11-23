@@ -83,8 +83,12 @@ COPY --chmod=0644 gate-profile.sh          /etc/profile.d/zz-pi-runner-gate.sh
 # whole contract, and `build-gate` is not linked (it stays reachable by name).
 RUN set -eux; \
     mkdir -p /usr/local/lib/pi-runner/gate-bin; \
+    # Resolve each candidate with gate-bin removed from PATH: once the first
+    # symlink exists, `command -v` would otherwise find the gate again and
+    # "discover" tools that are not really installed.
+    clean_path=$(printf '%s' "$PATH" | tr ':' '\n' | grep -v 'pi-runner/gate-bin' | paste -sd:); \
     for t in npm npx yarn corepack pnpm node-gyp make gcc g++ cc go cargo rustc cmake; do \
-      command -v "$t" >/dev/null 2>&1 || continue; \
+      PATH=$clean_path command -v "$t" >/dev/null 2>&1 || continue; \
       ln -sfn /usr/local/lib/pi-runner/build-gate "/usr/local/lib/pi-runner/gate-bin/$t"; \
     done; \
     ls -l /usr/local/lib/pi-runner/gate-bin; \

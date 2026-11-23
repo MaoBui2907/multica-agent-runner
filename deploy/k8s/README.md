@@ -257,7 +257,7 @@ actually caps peak concurrency (and runs as a build step in the image, so an
 image whose gate does not cap cannot be published):
 
 ```bash
-bash runners/pi/test-build-gate.sh   # 21 assertions: cap at 1/2/3 slots, pass-through,
+bash runners/pi/test-build-gate.sh   # 25 assertions: cap at 1/2/3 slots, pass-through,
                                     # timeout exit 75, exit-code propagation, brake kills only builds
 ```
 

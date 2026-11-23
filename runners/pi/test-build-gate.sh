@@ -94,12 +94,27 @@ timeout 10 env PI_BUILD_WAIT_TIMEOUT=3 heavytool
 check "slot is released even if the build leaked a daemon child" "[ $? -eq 0 ] && [ $((SECONDS - start)) -lt 3 ]"
 
 # ── 2c. login shells must not escape the gate ─────────────────────────────
-# profile script lives in /etc/profile.d in the image, next to this script in git
+# the profile script lives in /etc/profile.d in the image, next to this one in git
 cp "${HERE}/gate-profile.sh" "$WORK/profile.sh" 2>/dev/null || cp /etc/profile.d/zz-pi-runner-gate.sh "$WORK/profile.sh"
 out=$(env -i HOME="$HOME" PATH=/usr/local/bin:/usr/bin:/bin bash -c ". '$WORK/profile.sh'; printf '%s' \"\$PATH\"")
 check "gate-profile.sh re-prepends the gate after PATH is reset" "printf '%s' \"\$out\" | grep -q 'gate-bin'"
 out=$(env -i HOME="$HOME" PATH=/usr/local/lib/pi-runner/gate-bin:/usr/bin:/bin bash -c ". '$WORK/profile.sh'; printf '%s' \"\$PATH\"")
 check "gate-profile.sh is idempotent"                          "printf '%s' \"\$out\" | grep -c 'gate-bin' | grep -qx 1"
+
+# ── 2d. the recorded pid must be the process-group leader ────────────────
+# memory-brake kills -PGID; if the gate recorded a non-leader pid it would kill
+# the wrong thing (or nothing).
+: >"$WORK/gate.log"
+export PATH=$GATEBIN:$REALBIN:/usr/bin:/bin PI_BUILD_SLOTS=1 \
+       PI_BUILD_SLOT_DIR=$WORK/slots-pgid PI_BUILD_GATE_LOG=$WORK/gate.log \
+       HEAVY_SLEEP=3 HEAVY_TRACE=/dev/null
+heavytool & gate_bg=$!
+sleep 1
+pidf=$(ls "$WORK/slots-pgid"/slot.*.pid 2>/dev/null | head -n1)
+rec=$(tr -dc '0-9' <"$pidf" 2>/dev/null)
+pgid=$(awk '{print $5}' "/proc/$rec/stat" 2>/dev/null)
+check "gate records the build's process-group leader" "[ -n '$rec' ] && [ '$rec' = '$pgid' ]"
+wait "$gate_bg" 2>/dev/null
 
 # ── 3. exit code propagation and missing tool ──────────────────────────────
 export PATH=$GATEBIN:$REALBIN:/usr/bin:/bin PI_BUILD_SLOT_DIR=$WORK/slots \
