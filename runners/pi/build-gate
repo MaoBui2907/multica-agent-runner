@@ -12,7 +12,7 @@
 # over the 3 GiB ceiling.
 #
 # How it works: this script is installed as a symlink (or copy) named after each
-# heavy tool in $PI_GATE_BIN_DIR, and that directory is put first on PATH by
+# heavy tool in /usr/local/lib/pi-runner/gate-bin, put first on PATH by
 # entrypoint.sh. Calling `npm` therefore runs `build-gate npm ...`, which:
 #   1. resolves the real binary by scanning PATH and skipping this script,
 #   2. takes one of PI_BUILD_SLOTS flock semaphore slots,
