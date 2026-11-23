@@ -69,6 +69,30 @@ log "workspaces      = ${ws_count:-unknown} (PAT-scoped)"
 log "workspaces_root = $WS_ROOT"
 log "max_concurrent  = ${MULTICA_DAEMON_MAX_CONCURRENT_TASKS:-<default 20>}"
 
+# ── 4b. Heavy-work gate + memory brake (HYP-48) ─────────────
+# The daemon cap above bounds concurrent *tasks*; it does not bound how many
+# `npm install` / build processes run inside those tasks, and those are what
+# actually fill the 3 GiB cgroup. build-gate caps them at PI_BUILD_SLOTS
+# (default 2) per pod; memory-brake kills a build process group (never an
+# agent session) before the kernel kills the whole cgroup, because this pod
+# runs with memory.oom.group=1 and swap disabled.
+if [ -d /usr/local/lib/pi-runner/gate-bin ]; then
+  case ":$PATH:" in
+    *:/usr/local/lib/pi-runner/gate-bin:*) ;;
+    *) export PATH="/usr/local/lib/pi-runner/gate-bin:$PATH" ;;
+  esac
+  log "build_gate      = slots=${PI_BUILD_SLOTS:-2} wait=${PI_BUILD_WAIT_TIMEOUT:-900}s reap_grace=${PI_BUILD_GATE_REAP_GRACE:-10}s on PATH=$(command -v npm 2>/dev/null || echo none)"
+else
+  log "WARN: build_gate MISSING (/usr/local/lib/pi-runner/gate-bin) — heavy builds are NOT capped"
+fi
+
+if [ -x /usr/local/lib/pi-runner/memory-brake ] && [ "${PI_MEM_BRAKE_DISABLE:-0}" != "1" ]; then
+  log "memory_brake    = metric=${PI_MEM_BRAKE_METRIC:-working_set} pct=${PI_MEM_BRAKE_PCT:-85} hold=${PI_MEM_BRAKE_HOLD_SECS:-20}s"
+  setsid /usr/local/lib/pi-runner/memory-brake >/dev/null 2>&1 &
+else
+  log "WARN: memory_brake disabled — a single cgroup-wide OOMKill can take the whole runner down"
+fi
+
 # ── 5. Daemon ───────────────────────────────────────────────
 # --foreground     : container runtime quản lifecycle, KHÔNG dùng daemon autostart
 # --no-auto-update : không ghi đè binary trong container; nâng cấp = đổi image tag

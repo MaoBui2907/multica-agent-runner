@@ -21,7 +21,8 @@ RUN usermod -l agent -d /home/agent -m -s /bin/bash node \
 
 USER agent
 ENV HOME=/home/agent
-ENV PATH="/home/agent/.local/bin:/home/agent/.npm-global/bin:${PATH}"
+# gate-bin first: heavy build/install tools resolve to build-gate there (HYP-48).
+ENV PATH="/usr/local/lib/pi-runner/gate-bin:/home/agent/.local/bin:/home/agent/.npm-global/bin:${PATH}"
 WORKDIR /home/agent
 
 # ── multica CLI ────────────────────────────────────────────
@@ -69,6 +70,52 @@ RUN set -eux; \
 # ── scripts ────────────────────────────────────────────────
 COPY --chmod=0755 entrypoint.sh            /usr/local/bin/entrypoint.sh
 COPY --chmod=0755 git-credential-multica   /usr/local/bin/git-credential-multica
+COPY --chmod=0755 build-gate memory-brake  /usr/local/lib/pi-runner/
+# Shared slot-record contract (durable build pointer + /proc helpers). Both
+# build-gate and memory-brake source it, so a missing copy would silently
+# degrade the gate to flock-only and the brake to "never kill": assert here.
+COPY --chmod=0644 slot-record.sh           /usr/local/lib/pi-runner/
+COPY --chmod=0755 test-build-gate.sh gate-profile.sh /usr/local/lib/pi-runner/
+COPY --chmod=0755 verify-runner.sh         /usr/local/lib/pi-runner/verify-runner
+# /etc/profile overwrites PATH in this image, which would drop the gate for
+# login shells (`bash -lc`). Re-prepend it there too.
+COPY --chmod=0644 gate-profile.sh          /etc/profile.d/zz-pi-runner-gate.sh
+
+# ── heavy-work gate (HYP-48) ───────────────────────────────
+# Symlink only tools that actually exist in this image, so adding a toolchain
+# later does not silently ship a gate that points at nothing: the list is the
+# whole contract, and `build-gate` is not linked (it stays reachable by name).
+RUN set -eux; \
+    mkdir -p /usr/local/lib/pi-runner/gate-bin; \
+    # Resolve each candidate with gate-bin removed from PATH: once the first
+    # symlink exists, `command -v` would otherwise find the gate again and
+    # "discover" tools that are not really installed.
+    # The list is a superset on purpose: node:22-bookworm-slim only ships
+    # npm/npx/yarn/corepack today (no make/gcc/go/cargo/pnpm/cmake until they
+    # are apt-installed), and the loop skips whatever is absent. README §8 names
+    # the tools that actually resolve through the gate in *this* image.
+    test -r /usr/local/lib/pi-runner/slot-record.sh; \
+    clean_path=$(printf '%s' "$PATH" | tr ':' '\n' | grep -v 'pi-runner/gate-bin' | paste -sd:); \
+    for t in npm npx yarn corepack pnpm node-gyp make gcc g++ cc go cargo rustc cmake; do \
+      PATH=$clean_path command -v "$t" >/dev/null 2>&1 || continue; \
+      ln -sfn /usr/local/lib/pi-runner/build-gate "/usr/local/lib/pi-runner/gate-bin/$t"; \
+    done; \
+    ls -l /usr/local/lib/pi-runner/gate-bin; \
+    # Build-time assertions: a heavy tool must resolve through the gate in a
+    # non-login shell AND in a login shell (which is where /etc/profile wipes
+    # PATH — the reason gate-profile.sh exists). An image where either path
+    # escapes the gate is not shippable.
+    command -v npm | grep -qx /usr/local/lib/pi-runner/gate-bin/npm; \
+    bash -lc 'command -v npm' | grep -qx /usr/local/lib/pi-runner/gate-bin/npm; \
+    sh -lc 'command -v npm' | grep -qx /usr/local/lib/pi-runner/gate-bin/npm; \
+    # Build-time gate self-check: the test suite must pass in the image, not
+    # only on a laptop (it is the only proof the semaphore really caps). HOME is
+    # redirected so the root-run tests cannot leave root-owned state under
+    # /home/agent, which uid 1000 could then not write at runtime.
+    env HOME=/tmp/gate-build-test /usr/local/lib/pi-runner/test-build-gate.sh; \
+    rm -rf /tmp/gate-build-test; \
+    test ! -e /home/agent/.pi-runner
+
 USER agent
 
 WORKDIR /home/agent

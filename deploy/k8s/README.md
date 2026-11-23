@@ -136,19 +136,244 @@ Production should pin `sha-<short7>` or `vX.Y.Z`, never `latest`.
 
 ## 6. Apply and verify
 
-```bash
-kubectl apply -f deploy/k8s/pi-runner.yaml
+> **This file is not what production runs.** The live runners are three pods
+> named `multica-agent-0/1/2`, each with its own daemon identity and its own
+> runtime row; the ordinal naming implies a StatefulSet, which this file is not
+> (it describes a single-replica Deployment). Applying it as-is would create a
+> *second* workload. Until that is reconciled, apply the settings below to the
+> live workload and treat this file as the record of the values, not as the
+> object to `kubectl apply`.
 
-kubectl -n multica get events --sort-by=.lastTimestamp | tail
-kubectl -n multica logs -l app.kubernetes.io/name=multica-pi-runner -f
+Discover the live workload, then set the settings on it:
+
+```bash
+# 1. find it — do not assume the name in this file is the live one
+kubectl -n multica get sts,deploy
+kubectl -n multica get pods -l app.kubernetes.io/name=multica-pi-runner -o wide
+
+# 2. confirm which object owns a runner pod (this file cannot be trusted for it)
+pod=$(kubectl -n multica get pods -o name | grep -m1 -E 'agent-|pi-runner')
+kubectl -n multica get "$pod" -o jsonpath='{.metadata.ownerReferences[*].kind}/{.metadata.ownerReferences[*].name}{"\n"}'
+
+# 3. apply to that object (example: a StatefulSet named multica-agent)
+WL=statefulset/multica-agent    # <- from step 2
+kubectl -n multica set env "$WL" \
+  MULTICA_DAEMON_MAX_CONCURRENT_TASKS=8 \
+  PI_BUILD_SLOTS=2 PI_BUILD_WAIT_TIMEOUT=900 PI_BUILD_GATE_REAP_GRACE=10 \
+  PI_MEM_BRAKE_PCT=85 PI_MEM_BRAKE_METRIC=working_set
+
+kubectl -n multica rollout status "$WL"
 ```
+
+A `set env` edit restarts the pods. That is expected: the daemon reads its
+concurrency at start, and the image must be rebuilt for the gate anyway (see
+§5 and §8). Do not set these by hand in the UI console without writing the same
+values here — that is exactly the drift described in §7.
+
+Verify inside a runner pod (read-only, changes nothing):
+
+```bash
+kubectl -n multica exec <pod> -- /usr/local/lib/pi-runner/verify-runner
+# or: kubectl -n multica cp runners/pi/verify-runner.sh <pod>:/tmp/ && kubectl -n multica exec <pod> -- sh /tmp/verify-runner.sh
+```
+
+It prints `memory.max`, `memory.current`, `inactive_file`, `anon`, the sampled
+**working set** (the metric every threshold below uses), `memory.peak` for
+information only, oom counters, CPU throttling, whether the heavy-work gate is
+actually on `PATH`, gate slot wait + slot records, brake kills and aborted
+sessions, then `PASS` / `WARN` / `FAIL` per threshold (§9).
+
+Pod start-up should log, from `entrypoint.sh`:
+
+```
+[entrypoint] max_concurrent  = 8
+[entrypoint] build_gate      = slots=2 wait=900s reap_grace=10s on PATH=/usr/local/lib/pi-runner/gate-bin/npm
+[entrypoint] memory_brake    = metric=working_set pct=85 hold=20s
+```
+
+If you see `WARN: build_gate MISSING` or `WARN: memory_brake disabled`, the image
+is older than the manifest — rebuild before trusting the concurrency change.
 
 If the pod fails with `ImagePullBackOff`, the `ghcr-pull` secret is wrong or
 missing `read:packages`. If it fails with `permission_denied` while *pushing*
 from Actions, the package is not linked to the repository yet: open the
 package's settings and enable "Inherit access from source repository".
 
-## 7. Local checks
+## 7. Drift: `memory: 4Gi` in git vs 3 GiB in the cluster
+
+The live runners report `memory.max = 3221225472` = **3 GiB exactly**, while this
+manifest claimed `memory: 4Gi`. Anyone sizing concurrency from the file budgeted
+1 GiB per pod of RAM that never existed — that mismatch is why 20 concurrent
+tasks looked affordable on paper and why HYP-47 had to be measured against the
+real ceiling.
+
+Resolved in HYP-48 by declaring `memory: 3Gi` here, which is the measured truth.
+Wanting 4Gi for real (or 6 GiB, plan B of HYP-47) is a cluster change of
+3 × 1 GiB, not a one-line edit — decide it explicitly, then change both the
+cluster and this file in the same PR.
+
+How to not drift again:
+
+- the running value is whatever `kubectl -n multica get <workload> -o yaml`
+  shows; check it against this file whenever you touch either (§6, §9),
+- `verify-runner` prints `memory.max` — paste that number into the PR that
+  changes concurrency,
+- never edit env/resource values through the console without the same change in
+  git: the 8 vs 20 and 4Gi vs 3Gi gaps both came from console-side edits.
+
+## 8. Heavy-work gate and memory brake
+
+`MULTICA_DAEMON_MAX_CONCURRENT_TASKS` bounds concurrent *tasks*, not the heavy
+processes a task spawns. Measured (HYP-47): one pi session is ~20 MiB anonymous,
+but one `npm install next` adds ~386 MiB, a build tool-child keeps ~56 MiB, and
+the pod runs with `memory.oom.group=1` + `memory.swap.max=0` — touching
+`memory.max` kills **every task on that runner**, not just the build that
+overshot. At 8 concurrent tasks, 8 simultaneous heavy installs model at ~3.7 GiB
+> 3 GiB.
+
+Two mechanisms ship in the image, both configured by env in the manifest:
+
+| Mechanism | What it does | Knob |
+| --- | --- | --- |
+| `build-gate` | The heavy tools that actually exist in this image — **`npm`, `npx`, `yarn`, `corepack`** — are symlinked into `/usr/local/lib/pi-runner/gate-bin`, first on `PATH` (the Dockerfile loops over the wider list `npm npx yarn corepack pnpm node-gyp make gcc g++ cc go cargo rustc cmake` and **skips whatever is not installed**; `node:22-bookworm-slim` ships no C/Go/Rust/cmake toolchain, so inside this image only those four are gated. Add a toolchain via `apt-get` and it is gated automatically). At most `PI_BUILD_SLOTS` of them run at once, enforced with `flock` slots. Extra builds wait, then exit 75 with a clear message after `PI_BUILD_WAIT_TIMEOUT`. | `PI_BUILD_SLOTS` (default 2), `PI_BUILD_WAIT_TIMEOUT` (900 s) |
+| `memory-brake` | Samples the cgroup every 5 s against **working set** = `memory.current − inactive_file` (the metric k8s evicts on — *not* `memory.current`, which counts reclaimable page cache). If the working set stays above `PI_MEM_BRAKE_PCT` of `memory.max` for `PI_MEM_BRAKE_HOLD_SECS`, it TERM/KILLs the **process group** of the builds recorded by `build-gate` — never an agent session, never the daemon. Turns a whole-pod OOMKill into one killed build. | `PI_MEM_BRAKE_PCT` (85), `PI_MEM_BRAKE_METRIC` (`working_set`; `anon` or `current` for debugging), `PI_MEM_BRAKE_HOLD_SECS` (20) |
+
+The gate re-prepends itself in `/etc/profile.d/zz-pi-runner-gate.sh` because
+`/etc/profile` in this image overwrites `PATH`, which would otherwise let
+`bash -lc 'npm install'` skip the gate.
+
+### Slot records: why the N-th build survives a killed wrapper — and why it is reaped
+
+`flock` alone is not enough to bound concurrency. The kernel releases a flock
+when its holder dies, and the pi tool-watchdog does kill sessions (HYP-47 saw
+`status=aborted`). A `setsid` build outlives that kill — by design, so the brake
+can kill the whole tree — so the slot would be handed to the next build while
+the orphan still ran: measured peak concurrency 2 with `PI_BUILD_SLOTS=1`
+(HYP-49 MAJOR-1).
+
+So each granted slot writes a durable record `slot.N.record`:
+
+```
+pid=<process-group leader>
+starttime=<field 22 of /proc/<pid>/stat>
+cmd=<tool>
+since=<UTC>
+detached=<0|1>
+```
+
+- the **build writes it itself** before `exec`ing the real tool, so a SIGKILL of
+  the wrapper in the window between fork and record cannot produce an unrecorded
+  build;
+- the wrapper never deletes a record whose **process group is still alive**
+  (`live` / `orphan-live`) — that build still holds the memory the slot bounds;
+- a slot is granted only when its record's group is gone, or the pid was
+  recycled (`pgid != pid`, or the starttime differs) — then it is logged as
+  `action=reclaim state=recycled` and replaced;
+- the brake kills `-PGID`, not `-PID`, so an orphan whose leader already exited
+  is still killable, and it verifies `pgid == pid` **and** the recorded
+  `starttime` first. A mismatch is logged `action=skip-reused-pid` and is never
+  killed — a pid number can be reused by an unrelated process group.
+
+**Orphan reaping (HYP-52).** Holding a slot forever against a build whose
+wrapper was killed would deadlock the pod: one orphan that ignores `TERM` blocks
+every later build for `PI_BUILD_WAIT_TIMEOUT` (900 s), and with 2 slots the pod
+loses the ability to build until restart. So the record carries `detached`, and
+the gate acts on it:
+
+| Record | Means | Gate behaviour |
+| --- | --- | --- |
+| `detached=1` | the wrapper exited on its **normal** path (the build leader finished) and left a process group behind — `npm run dev`, a watcher, a test server | **never reaped.** The slot stays closed while those processes run; the brake is what ends them under memory pressure |
+| `detached=0` | the wrapper died **abnormally** (SIGKILL from the tool watchdog, agent cancel). Nobody owns the group | **reaped**: `TERM -PGID` → wait `PI_BUILD_GATE_REAP_GRACE` (default 10 s) → rescan `/proc` by pgid → `KILL -PGID`. Logged `action=reap-orphan … signal=TERM\|KILL`, then `action=reap-done`. The slot is granted only after the group has no live process left. If it somehow survives the KILL, the gate keeps waiting and fails with 75 saying the orphan could not be reaped |
+
+The distinction is what keeps the fix from killing legitimate long-lived
+children: only a wrapper that was killed before it could mark the record leaves
+a reapable orphan.
+
+Honest limits — do not read this as "heavy parallel builds are impossible now":
+
+- the gate only sees commands resolved through `PATH`. `node_modules/.bin/tsc`,
+  an absolute `/usr/local/bin/npm`, or a script that imports a bundler directly
+  bypasses it;
+- it caps **concurrency**, not the size of a single build: one `docker build`-like
+  step inside a task can still be large (memory-brake is the safety net);
+- `PI_BUILD_SLOTS=0` disables it (no image rebuild) — use as a quick rollback of
+  the gate alone if it starves legitimate work;
+- a build that leaves children in its own process group keeps its slot until
+  those children exit: they still hold memory. That covers a deliberately
+  detached `npm run dev` (**never reaped**) *and* an orphan the gate could not
+  kill (`action=reap-failed`); in both cases the brake ends the group under
+  memory pressure, and `verify-runner` prints
+  `records=`/`leader_alive=`/`detached=` plus `slot_held=`/`reaped=` so it is
+  visible;
+- a record written by an image older than this one (`slot.N.pid`, no starttime)
+  is treated as occupied but **never killed** — it cannot be verified. Rebuild
+  the image to get killable records;
+- if `memory.stat` is unreadable (cgroup v1 host) the working set cannot be
+  computed at all; the brake then logs `action=degraded
+  reason=no-memory-stat using=current` and falls back to `memory.current`, which
+  means that specific pod is back to page-cache-blind braking. Fix the cgroup
+  mount rather than trusting the numbers;
+- the brake kills the current builds when the pod is already near the ceiling;
+  that is data loss for those tasks (they see a killed build), which is why it is
+  a last resort below `memory.max` rather than the primary control.
+
+Both are covered by `runners/pi/test-build-gate.sh`, which asserts the semaphore
+actually caps peak concurrency (and runs as a build step in the image, so an
+image whose gate does not cap cannot be published):
+
+```bash
+bash runners/pi/test-build-gate.sh   # 74 assertions: cap at 1/2/3 slots, pass-through, nested
+                                    # PI_BUILD_GATE_HELD, timeout exit 75, exit-code propagation,
+                                    # SIGKILL → reap → peak concurrency <= slots, TERM-then-KILL
+                                    # escalation, detached records never reaped, leaderless group
+                                    # kill, recycled-pid refusal, brake fires on working set
+```
+
+## 9. Rollback and stop thresholds
+
+Roll back one line (restores the pre-change ceiling on the live workload; the
+pods restart and running tasks are lost — prefer a quiet window). Substitute the
+workload you found in §6 if it is not `statefulset/multica-agent`:
+
+```bash
+kubectl -n multica set env statefulset/multica-agent MULTICA_DAEMON_MAX_CONCURRENT_TASKS=20
+```
+
+Narrower variants, same shape:
+
+```bash
+# gate is queueing builds too aggressively (or a build tool misbehaves): keep concurrency, stop metering
+kubectl -n multica set env statefulset/multica-agent PI_BUILD_SLOTS=0
+# revert everything in git and reapply the recorded values
+ git revert <sha-of-this-pr>   # then re-run §6 with the previous values
+```
+
+Measure with `verify-runner` (§6) on each runner. Stop and roll back on any of:
+
+| Signal | Stop threshold | Why |
+| --- | --- | --- |
+| `oom_kill` / `oom_group_kill` in `memory.events` | **any** increment | `oom.group=1`: one kill wipes every task on the runner |
+| **working set** (`memory.current − inactive_file`, sampled over ~10 s by `verify-runner`) | > 90% of `memory.max` (2.7 GiB) | the model says 8 heavy installs overshoot 3 GiB; working set is what cannot be reclaimed, so it is the real headroom |
+| working set sustained | 80–90% for a full working day | no headroom left for one more task |
+| **Hang** — tasks not finishing without any OOM | any task whose session duration passes the p90 of 993 s *and* pod working set > 75%, or `status=aborted` sessions appearing with no oom event | HYP-47: the real failure mode at 74% of the ceiling was slowdown/hang, not OOMKill. "No error in the log" is not evidence of health |
+| CPU throttling (`throttled_usec / usage_usec`) | > 15% | CPU was already the earlier bottleneck (0.39% → 1.03% throttling from 5 → 20 tasks); throttling hurts p90 long before RAM does |
+| `build-gate` slot wait p90 | > 900 s, or any `action=timeout` recurring | concurrency is above what the pod can actually serve; the queue is doing the limiting |
+| `build-gate` `action=reap-orphan` / `action=reap-done` | recurring, or any `action=reap-failed` | orphaned build groups are being reaped because their wrapper was SIGKILLed. A few are the price of a watchdog kill; a steady stream means sessions are being killed often — find out why. `reap-failed` means a group survived TERM+KILL and its slot stays closed |
+| `build-gate` `detached=` / `action=slot-held … reason=detached` | a long-lived child (`npm run dev`) holds a slot | legitimate and never reaped, but it does consume one of `PI_BUILD_SLOTS` until it exits; the brake ends it under memory pressure |
+| `memory-brake` kills | ≥ 1 in a day | the pod reached the brake zone; the ceiling is too close |
+
+`memory.peak` is **not** a threshold: it is the peak of `memory.current`,
+which includes reclaimable page cache. On a healthy runner it sits well above
+the working set (HYP-49 measured 85% peak against 15% working set at idle), so
+treating it as pressure both hides real pressure and provokes false rollbacks.
+`verify-runner` prints it as information only.
+
+Do not treat "no OOMKill seen" as success: in HYP-47 no level of the load test
+OOM-killed, while the harness session inside the pod hung and was cut by the
+tool watchdog. The pass criterion is `verify-runner` = PASS for 24 h of normal
+work plus one deliberate burst of 8 concurrent tasks.
+
+## 10. Local checks
 
 No docker and no root needed for the entrypoint behaviour test:
 
@@ -158,6 +383,8 @@ bash runners/pi/tests/entrypoint_test.sh   # 4 behaviour cases, stubs only
 shellcheck runners/pi/entrypoint.sh
 actionlint .github/workflows/build-pi-runner.yml
 kubeconform -strict -summary deploy/k8s/pi-runner.yaml
+bash runners/pi/test-build-gate.sh    # gate + brake behaviour, no cluster needed
+sh -n runners/pi/verify-runner.sh
 ```
 
 The `entrypoint-contract` job in `build-pi-runner.yml` runs the same test on
@@ -166,3 +393,6 @@ feature branch does not start the workflow. The `build` job declares
 `needs: entrypoint-contract`, so a change that silently re-introduces a
 required startup dependency fails CI before any image is built or pushed,
 release tags included.
+
+If `kubeconform`/`actionlint` are unavailable, at minimum confirm the manifest
+still parses (`kubectl apply --dry-run=client -f deploy/k8s/pi-runner.yaml`).
