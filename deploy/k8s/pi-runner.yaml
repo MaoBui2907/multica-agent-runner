@@ -58,6 +58,13 @@ spec:
             # memory.swap.max=0 the kernel kills the entire cgroup, i.e. every
             # task on that runner. Raise this only together with PI_BUILD_SLOTS
             # and the memory limit.
+            #
+            # Supersedes HYP-41, which recommended 3 concurrent tasks per pod as
+            # the RAM-safe default. HYP-47 measured the real cluster (peak 5, 3
+            # GiB/pod) and plan A of HYP-47 replaced that recommendation: 8/pod
+            # is affordable *because* the heavy-work gate below caps concurrent
+            # builds at 2/pod. Do not read 8 without it — 8 ungated installs is
+            # the ~3.7 GiB overshoot that trips the whole-cgroup OOM kill.
             - name: MULTICA_DAEMON_MAX_CONCURRENT_TASKS
               value: "8"
             # Heavy build/install cap per pod (HYP-48). Default in the image is
@@ -71,8 +78,16 @@ spec:
               value: "900"
             # memory-brake fires at this % of the cgroup limit and kills the
             # build process group only — never an agent session or the daemon.
+            # The percentage applies to WORKING SET (memory.current minus
+            # inactive_file, the metric k8s evicts on), not to memory.current:
+            # page cache is reclaimable and killed legitimate builds at 85%
+            # while the pod was nowhere near OOM (HYP-49). PI_MEM_BRAKE_METRIC
+            # may be set to `anon` (anonymous memory only) or `current` (the
+            # old, not recommended behaviour) for debugging.
             - name: PI_MEM_BRAKE_PCT
               value: "85"
+            - name: PI_MEM_BRAKE_METRIC
+              value: "working_set"
           # Tokens stay files (entrypoint reads /run/secrets/git/multica-pat and
           # git-credential-multica reads /run/secrets/git/github-token),
           # never env vars.

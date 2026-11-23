@@ -159,7 +159,7 @@ kubectl -n multica get "$pod" -o jsonpath='{.metadata.ownerReferences[*].kind}/{
 WL=statefulset/multica-agent    # <- from step 2
 kubectl -n multica set env "$WL" \
   MULTICA_DAEMON_MAX_CONCURRENT_TASKS=8 \
-  PI_BUILD_SLOTS=2 PI_BUILD_WAIT_TIMEOUT=900 PI_MEM_BRAKE_PCT=85
+  PI_BUILD_SLOTS=2 PI_BUILD_WAIT_TIMEOUT=900 PI_MEM_BRAKE_PCT=85 PI_MEM_BRAKE_METRIC=working_set
 
 kubectl -n multica rollout status "$WL"
 ```
@@ -176,8 +176,10 @@ kubectl -n multica exec <pod> -- /usr/local/lib/pi-runner/verify-runner
 # or: kubectl -n multica cp runners/pi/verify-runner.sh <pod>:/tmp/ && kubectl -n multica exec <pod> -- sh /tmp/verify-runner.sh
 ```
 
-It prints `memory.max`, `memory.peak`, oom counters, CPU throttling, whether the
-heavy-work gate is actually on `PATH`, gate slot wait, brake kills and aborted
+It prints `memory.max`, `memory.current`, `inactive_file`, `anon`, the sampled
+**working set** (the metric every threshold below uses), `memory.peak` for
+information only, oom counters, CPU throttling, whether the heavy-work gate is
+actually on `PATH`, gate slot wait + slot records, brake kills and aborted
 sessions, then `PASS` / `WARN` / `FAIL` per threshold (§9).
 
 Pod start-up should log, from `entrypoint.sh`:
@@ -185,7 +187,7 @@ Pod start-up should log, from `entrypoint.sh`:
 ```
 [entrypoint] max_concurrent  = 8
 [entrypoint] build_gate      = slots=2 wait=900s on PATH=/usr/local/lib/pi-runner/gate-bin/npm
-[entrypoint] memory_brake    = pct=85 hold=20s
+[entrypoint] memory_brake    = metric=working_set pct=85 hold=20s
 ```
 
 If you see `WARN: build_gate MISSING` or `WARN: memory_brake disabled`, the image
@@ -232,12 +234,43 @@ Two mechanisms ship in the image, both configured by env in the manifest:
 
 | Mechanism | What it does | Knob |
 | --- | --- | --- |
-| `build-gate` | `npm`, `npx`, `yarn`, `corepack`, `pnpm`, `node-gyp`, `make`, `gcc`, `g++`, `cc`, `go`, `cargo`, `rustc`, `cmake` are symlinked into `/usr/local/lib/pi-runner/gate-bin`, first on `PATH`. At most `PI_BUILD_SLOTS` of them run at once, enforced with `flock` slots. Extra builds wait, then exit 75 with a clear message after `PI_BUILD_WAIT_TIMEOUT`. | `PI_BUILD_SLOTS` (default 2), `PI_BUILD_WAIT_TIMEOUT` (900 s) |
-| `memory-brake` | Samples the cgroup every 5 s. If usage stays above `PI_MEM_BRAKE_PCT` of `memory.max` for `PI_MEM_BRAKE_HOLD_SECS`, it TERM/KILLs the process group of the builds currently holding a gate slot — never an agent session, never the daemon. Turns a whole-pod OOMKill into one killed build. | `PI_MEM_BRAKE_PCT` (85), `PI_MEM_BRAKE_HOLD_SECS` (20) |
+| `build-gate` | The heavy tools that actually exist in this image — **`npm`, `npx`, `yarn`, `corepack`** — are symlinked into `/usr/local/lib/pi-runner/gate-bin`, first on `PATH` (the Dockerfile loops over the wider list `npm npx yarn corepack pnpm node-gyp make gcc g++ cc go cargo rustc cmake` and **skips whatever is not installed**; `node:22-bookworm-slim` ships no C/Go/Rust/cmake toolchain, so inside this image only those four are gated. Add a toolchain via `apt-get` and it is gated automatically). At most `PI_BUILD_SLOTS` of them run at once, enforced with `flock` slots. Extra builds wait, then exit 75 with a clear message after `PI_BUILD_WAIT_TIMEOUT`. | `PI_BUILD_SLOTS` (default 2), `PI_BUILD_WAIT_TIMEOUT` (900 s) |
+| `memory-brake` | Samples the cgroup every 5 s against **working set** = `memory.current − inactive_file` (the metric k8s evicts on — *not* `memory.current`, which counts reclaimable page cache). If the working set stays above `PI_MEM_BRAKE_PCT` of `memory.max` for `PI_MEM_BRAKE_HOLD_SECS`, it TERM/KILLs the **process group** of the builds recorded by `build-gate` — never an agent session, never the daemon. Turns a whole-pod OOMKill into one killed build. | `PI_MEM_BRAKE_PCT` (85), `PI_MEM_BRAKE_METRIC` (`working_set`; `anon` or `current` for debugging), `PI_MEM_BRAKE_HOLD_SECS` (20) |
 
 The gate re-prepends itself in `/etc/profile.d/zz-pi-runner-gate.sh` because
 `/etc/profile` in this image overwrites `PATH`, which would otherwise let
 `bash -lc 'npm install'` skip the gate.
+
+### Slot records: why the N-th build survives a killed wrapper
+
+`flock` alone is not enough to bound concurrency. The kernel releases a flock
+when its holder dies, and the pi tool-watchdog does kill sessions (HYP-47 saw
+`status=aborted`). A `setsid` build outlives that kill — by design, so the brake
+can kill the whole tree — so the slot would be handed to the next build while
+the orphan still ran: measured peak concurrency 2 with `PI_BUILD_SLOTS=1`
+(HYP-49 MAJOR-1).
+
+So each granted slot writes a durable record `slot.N.record`:
+
+```
+pid=<process-group leader>
+starttime=<field 22 of /proc/<pid>/stat>
+cmd=<tool>
+since=<UTC>
+```
+
+- the **build writes it itself** before `exec`ing the real tool, so a SIGKILL of
+the wrapper in the window between fork and record cannot produce an unrecorded
+build;
+- the wrapper never deletes a record whose **process group is still alive**
+  (`live` / `orphan-live`) — that build still holds the memory the slot bounds;
+- a slot is granted only when its record's group is gone, or the pid was
+  recycled (`pgid != pid`, or the starttime differs) — then it is logged as
+  `action=reclaim state=recycled` and replaced;
+- the brake kills `-PGID`, not `-PID`, so an orphan whose leader already exited
+  is still killable, and it verifies `pgid == pid` **and** the recorded
+  `starttime` first. A mismatch is logged `action=skip-reused-pid` and is never
+  killed — a pid number can be reused by an unrelated process group.
 
 Honest limits — do not read this as "heavy parallel builds are impossible now":
 
@@ -248,8 +281,19 @@ Honest limits — do not read this as "heavy parallel builds are impossible now"
   step inside a task can still be large (memory-brake is the safety net);
 - `PI_BUILD_SLOTS=0` disables it (no image rebuild) — use as a quick rollback of
   the gate alone if it starves legitimate work;
-- the brake only kills a recorded PID whose process group still belongs to it
-  (a stale pid file cannot redirect it at an unrelated process);
+- a build that leaves children in its own process group keeps its slot until
+  those children exit. That is intentional (they still hold memory) but it means
+  a long-lived `npm run dev` started through the gate can close a slot; the
+  brake is what ends it under pressure, and `verify-runner` prints
+  `records=`/`leader_alive=` plus `slot_held` so it is visible;
+- a record written by an image older than this one (`slot.N.pid`, no starttime)
+  is treated as occupied but **never killed** — it cannot be verified. Rebuild
+  the image to get killable records;
+- if `memory.stat` is unreadable (cgroup v1 host) the working set cannot be
+  computed at all; the brake then logs `action=degraded
+  reason=no-memory-stat using=current` and falls back to `memory.current`, which
+  means that specific pod is back to page-cache-blind braking. Fix the cgroup
+  mount rather than trusting the numbers;
 - the brake kills the current builds when the pod is already near the ceiling;
   that is data loss for those tasks (they see a killed build), which is why it is
   a last resort below `memory.max` rather than the primary control.
@@ -259,8 +303,10 @@ actually caps peak concurrency (and runs as a build step in the image, so an
 image whose gate does not cap cannot be published):
 
 ```bash
-bash runners/pi/test-build-gate.sh   # 26 assertions: cap at 1/2/3 slots, pass-through,
-                                    # timeout exit 75, exit-code propagation, brake kills only builds
+bash runners/pi/test-build-gate.sh   # 58 assertions: cap at 1/2/3 slots, pass-through, nested
+                                    # PI_BUILD_GATE_HELD, timeout exit 75, exit-code propagation,
+                                    # SIGKILL→peak concurrency <= slots, leaderless group kill,
+                                    # recycled-pid refusal, brake fires on working set not cache
 ```
 
 ## 9. Rollback and stop thresholds
@@ -287,12 +333,19 @@ Measure with `verify-runner` (§6) on each runner. Stop and roll back on any of:
 | Signal | Stop threshold | Why |
 | --- | --- | --- |
 | `oom_kill` / `oom_group_kill` in `memory.events` | **any** increment | `oom.group=1`: one kill wipes every task on the runner |
-| `memory.peak` | > 90% of `memory.max` (2.7 GiB) | the model says 8 heavy installs overshoot 3 GiB; peak is the leading indicator |
-| `memory.peak` sustained | 80–90% for a full working day | no headroom left for one more task |
-| **Hang** — tasks not finishing without any OOM | any task whose session duration passes the p90 of 993 s *and* pod memory > 75%, or `status=aborted` sessions appearing with no oom event | HYP-47: the real failure mode at 74% of the ceiling was slowdown/hang, not OOMKill. "No error in the log" is not evidence of health |
+| **working set** (`memory.current − inactive_file`, sampled over ~10 s by `verify-runner`) | > 90% of `memory.max` (2.7 GiB) | the model says 8 heavy installs overshoot 3 GiB; working set is what cannot be reclaimed, so it is the real headroom |
+| working set sustained | 80–90% for a full working day | no headroom left for one more task |
+| **Hang** — tasks not finishing without any OOM | any task whose session duration passes the p90 of 993 s *and* pod working set > 75%, or `status=aborted` sessions appearing with no oom event | HYP-47: the real failure mode at 74% of the ceiling was slowdown/hang, not OOMKill. "No error in the log" is not evidence of health |
 | CPU throttling (`throttled_usec / usage_usec`) | > 15% | CPU was already the earlier bottleneck (0.39% → 1.03% throttling from 5 → 20 tasks); throttling hurts p90 long before RAM does |
 | `build-gate` slot wait p90 | > 900 s, or any `action=timeout` recurring | concurrency is above what the pod can actually serve; the queue is doing the limiting |
+| `build-gate` `action=slot-held` | recurring, especially with `leader_alive=0` | a killed wrapper left a build group behind; the slot is correctly held but builds will queue until it ends — lower concurrency or find the orphan |
 | `memory-brake` kills | ≥ 1 in a day | the pod reached the brake zone; the ceiling is too close |
+
+`memory.peak` is **not** a threshold: it is the peak of `memory.current`,
+which includes reclaimable page cache. On a healthy runner it sits well above
+the working set (HYP-49 measured 85% peak against 15% working set at idle), so
+treating it as pressure both hides real pressure and provokes false rollbacks.
+`verify-runner` prints it as information only.
 
 Do not treat "no OOMKill seen" as success: in HYP-47 no level of the load test
 OOM-killed, while the harness session inside the pod hung and was cut by the

@@ -71,6 +71,10 @@ RUN set -eux; \
 COPY --chmod=0755 entrypoint.sh            /usr/local/bin/entrypoint.sh
 COPY --chmod=0755 git-credential-multica   /usr/local/bin/git-credential-multica
 COPY --chmod=0755 build-gate memory-brake  /usr/local/lib/pi-runner/
+# Shared slot-record contract (durable build pointer + /proc helpers). Both
+# build-gate and memory-brake source it, so a missing copy would silently
+# degrade the gate to flock-only and the brake to "never kill": assert here.
+COPY --chmod=0644 slot-record.sh           /usr/local/lib/pi-runner/
 COPY --chmod=0755 test-build-gate.sh gate-profile.sh /usr/local/lib/pi-runner/
 COPY --chmod=0755 verify-runner.sh         /usr/local/lib/pi-runner/verify-runner
 # /etc/profile overwrites PATH in this image, which would drop the gate for
@@ -86,6 +90,11 @@ RUN set -eux; \
     # Resolve each candidate with gate-bin removed from PATH: once the first
     # symlink exists, `command -v` would otherwise find the gate again and
     # "discover" tools that are not really installed.
+    # The list is a superset on purpose: node:22-bookworm-slim only ships
+    # npm/npx/yarn/corepack today (no make/gcc/go/cargo/pnpm/cmake until they
+    # are apt-installed), and the loop skips whatever is absent. README §8 names
+    # the tools that actually resolve through the gate in *this* image.
+    test -r /usr/local/lib/pi-runner/slot-record.sh; \
     clean_path=$(printf '%s' "$PATH" | tr ':' '\n' | grep -v 'pi-runner/gate-bin' | paste -sd:); \
     for t in npm npx yarn corepack pnpm node-gyp make gcc g++ cc go cargo rustc cmake; do \
       PATH=$clean_path command -v "$t" >/dev/null 2>&1 || continue; \

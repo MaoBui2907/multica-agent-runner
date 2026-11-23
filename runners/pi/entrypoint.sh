@@ -87,7 +87,7 @@ else
 fi
 
 if [ -x /usr/local/lib/pi-runner/memory-brake ] && [ "${PI_MEM_BRAKE_DISABLE:-0}" != "1" ]; then
-  log "memory_brake    = pct=${PI_MEM_BRAKE_PCT:-85} hold=${PI_MEM_BRAKE_HOLD_SECS:-20}s"
+  log "memory_brake    = metric=${PI_MEM_BRAKE_METRIC:-working_set} pct=${PI_MEM_BRAKE_PCT:-85} hold=${PI_MEM_BRAKE_HOLD_SECS:-20}s"
   setsid /usr/local/lib/pi-runner/memory-brake >/dev/null 2>&1 &
 else
   log "WARN: memory_brake disabled — a single cgroup-wide OOMKill can take the whole runner down"
