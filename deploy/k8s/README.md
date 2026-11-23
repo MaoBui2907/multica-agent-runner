@@ -20,17 +20,37 @@ kubectl -n multica create secret generic multica-runner \
   --from-literal=MULTICA_WORKSPACE_SLUG=my-workspace
 ```
 
-## 3. Multica PAT Secret (`/run/secrets/multica-pat`)
+## 3. Git Secret (`/run/secrets/git/`)
 
-The daemon PAT is mounted as a file, never injected through `env`.
+Both tokens are mounted as files, never injected through `env`. The secret has
+exactly two keys:
+
+- `multica-pat` — multica daemon auth, read by `entrypoint.sh`.
+- `github-token` — git push/PR, read by `git-credential-multica`.
 
 ```bash
-kubectl -n multica create secret generic multica-pat \
-  --from-file=multica-pat=/path/to/pat.txt
+kubectl -n multica create secret generic multica-git \
+  --from-file=multica-pat=/path/to/pat.txt \
+  --from-file=github-token=/path/to/github-token.txt
 ```
 
-The volume is mounted `readOnly` at `/run/secrets` with `defaultMode: 0440` so
-uid/fsGroup `1000` can read it while it stays non-executable.
+The volume is mounted `readOnly` at `/run/secrets/git` with `defaultMode: 0440`
+so uid/fsGroup `1000` can read it while it stays non-executable. The paths must
+match both scripts (`/run/secrets/git/multica-pat`,
+`/run/secrets/git/github-token`).
+
+## 3b. pi / pi-bolt
+
+The image installs **pi-bolt** `bolt-v1.3.0` as a real binary under
+`/usr/local/lib/pi-bolt`, with `/usr/local/bin/pi-bolt` and the alias
+`/usr/local/bin/pi -> pi-bolt`. Nothing is installed under `$HOME`, so the
+image survives `HOME` being unset or masked.
+
+Hard constraint: **never mount a volume over `/home/agent`** (or any path under
+it). That was the original failure mode: it hid the `$HOME`-dependent `pi`
+symlink chain and produced `[entrypoint] pi=MISSING`. The image also no longer
+depends on that chain, but masking `$HOME` still breaks the daemon workspace
+under `/home/agent/workspaces`.
 
 ## 4. Image pull Secret for private GHCR
 
@@ -57,7 +77,8 @@ spec:
 | Token | Scope | Used for |
 | --- | --- | --- |
 | GitHub PAT | `read:packages` | kubelet pulling the private image |
-| Multica PAT | multica daemon auth | `entrypoint.sh` login, mounted `/run/secrets/multica-pat` |
+| GitHub token | repo scope | `git-credential-multica`, mounted `/run/secrets/git/github-token` |
+| Multica PAT | multica daemon auth | `entrypoint.sh` login, mounted `/run/secrets/git/multica-pat` |
 
 Never put either token in `env`, in the manifest, or in git.
 

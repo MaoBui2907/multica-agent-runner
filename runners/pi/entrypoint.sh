@@ -13,9 +13,20 @@ die() { echo "[entrypoint] FATAL: $*" >&2; exit 1; }
 
 # ── 0. Tiền kiểm ────────────────────────────────────────────
 log "multica=$(multica version 2>/dev/null || echo unknown)"
-log "pi=$(pi --version 2>/dev/null || echo MISSING)"
+log "pi=$(pi --version 2>/dev/null || echo MISSING) path=$(command -v pi 2>/dev/null || echo MISSING)"
+log "pi-bolt=$(pi-bolt --version 2>/dev/null || echo MISSING) path=$(command -v pi-bolt 2>/dev/null || echo MISSING)"
 
-command -v pi      >/dev/null || die "pi not on PATH (daemon sẽ từ chối start)"
+# On failure print enough context to diagnose without another round-trip:
+# PATH, identity and where `pi` actually resolves to.
+diag() {
+  log "PATH=$PATH"
+  log "id=$(id 2>/dev/null || echo unknown)"
+  log "readlink pi=$(readlink -f "$(command -v pi 2>/dev/null || echo /nonexistent)" 2>/dev/null || echo MISSING)"
+  log "readlink pi-bolt=$(readlink -f "$(command -v pi-bolt 2>/dev/null || echo /nonexistent)" 2>/dev/null || echo MISSING)"
+}
+
+command -v pi      >/dev/null || { diag; die "pi not on PATH (daemon sẽ từ chối start)"; }
+command -v pi-bolt >/dev/null || { diag; die "pi-bolt not on PATH"; }
 command -v git     >/dev/null || die "git not on PATH"
 command -v multica >/dev/null || die "multica CLI not on PATH"
 

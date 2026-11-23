@@ -50,11 +50,12 @@ spec:
                 secretKeyRef:
                   name: multica-runner
                   key: MULTICA_WORKSPACE_SLUG
-          # PAT stays a file (entrypoint reads /run/secrets/multica-pat),
-          # never an env var.
+          # Tokens stay files (entrypoint reads /run/secrets/git/multica-pat and
+          # git-credential-multica reads /run/secrets/git/github-token),
+          # never env vars.
           volumeMounts:
-            - name: multica-pat
-              mountPath: /run/secrets
+            - name: multica-git
+              mountPath: /run/secrets/git
               readOnly: true
           resources:
             requests:
@@ -67,10 +68,11 @@ spec:
             allowPrivilegeEscalation: false
             capabilities:
               drop: ["ALL"]
-      # No volume over /home/agent: the image installs multica/pi there,
-      # an emptyDir would hide them.
+      # No volume over /home/agent: the image installs multica/pi config there,
+      # an emptyDir would hide it. pi/pi-bolt themselves live in /usr/local,
+      # but the daemon workspace still depends on $HOME.
       volumes:
-        - name: multica-pat
+        - name: multica-git
           secret:
-            secretName: multica-pat
+            secretName: multica-git
             defaultMode: 0440

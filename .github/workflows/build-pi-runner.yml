@@ -25,6 +25,8 @@ jobs:
     name: Build and push
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -74,6 +76,7 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Build and push
+        id: build
         uses: docker/build-push-action@v6
         with:
           context: runners/pi
@@ -86,3 +89,93 @@ jobs:
           cache-to: type=gha,mode=max
           provenance: false
           sbom: false
+
+  verify:
+    name: Verify runtime contract (${{ matrix.platform }})
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [linux/amd64, linux/arm64]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Static check — no legacy pi installer
+        shell: bash
+        run: |
+          if grep -rn "pi.dev/install.sh" runners/; then
+            echo "::error::legacy pi.dev installer must not be used" >&2
+            exit 1
+          fi
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Resolve image name
+        shell: bash
+        run: echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/multica-agent-runner/pi" >> "$GITHUB_ENV"
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: pi must resolve with uid 1000 and no usable HOME
+        shell: bash
+        run: |
+          IMAGE="${{ env.IMAGE }}@${{ needs.build.outputs.digest }}"
+          docker run --rm --platform "${{ matrix.platform }}" \
+            --user 1000:1000 -e HOME=/nonexistent \
+            --entrypoint sh "$IMAGE" -ec '
+              test "$(id -u)" = 1000
+              command -v pi >/dev/null
+              command -v pi-bolt >/dev/null
+              test "$(command -v pi)" = /usr/local/bin/pi
+              test "$(readlink /usr/local/bin/pi)" = pi-bolt
+              pi --version | grep -F "Pi-Bolt"
+              pi-bolt --version | grep -F "Pi-Bolt"
+              test ! -e /home/agent/.local/bin/pi
+              ! npm ls -g --depth=0 2>/dev/null | grep -q "@earendil-works/pi-coding-agent"
+              test ! -e /run/secrets/git
+            '
+
+      - name: pi must write $HOME/.pi as uid 1000 with real HOME
+        shell: bash
+        run: |
+          IMAGE="${{ env.IMAGE }}@${{ needs.build.outputs.digest }}"
+          docker run --rm --platform "${{ matrix.platform }}" \
+            --user 1000:1000 -e HOME=/home/agent \
+            --entrypoint sh "$IMAGE" -ec '
+              test "$(id -u)" = 1000
+              test -d "$HOME"
+              # Any pre-existing ~/.pi must already belong to uid 1000.
+              if [ -e "$HOME/.pi" ]; then
+                test "$(stat -c %u:%g "$HOME/.pi")" = "1000:1000"
+              fi
+              if [ -e "$HOME/.pi/agent" ]; then
+                test "$(stat -c %u:%g "$HOME/.pi/agent")" = "1000:1000"
+              fi
+              # These are exactly the writes that failed with root-owned ~/.pi.
+              mkdir -p "$HOME/.pi/agent/sessions"
+              touch "$HOME/.pi/agent/trust.json.lock"
+              test "$(stat -c %u "$HOME/.pi/agent")" = 1000
+              test "$(stat -c %u "$HOME/.pi/agent/sessions")" = 1000
+              test "$(stat -c %u "$HOME/.pi/agent/trust.json.lock")" = 1000
+              rm -f "$HOME/.pi/agent/trust.json.lock"
+              pi --version | grep -F "Pi-Bolt"
+            '
+
+      - name: pi must survive /home/agent being masked
+        if: matrix.platform == 'linux/amd64'
+        shell: bash
+        run: |
+          IMAGE="${{ env.IMAGE }}@${{ needs.build.outputs.digest }}"
+          docker run --rm --platform "${{ matrix.platform }}" \
+            --user 1000:1000 \
+            --mount type=tmpfs,destination=/home/agent \
+            --entrypoint sh "$IMAGE" -ec 'pi --version | grep -F "Pi-Bolt"'
