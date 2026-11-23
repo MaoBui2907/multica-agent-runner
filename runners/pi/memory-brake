@@ -1,0 +1,98 @@
+#!/usr/bin/env bash
+# memory-brake — keep the runner pod below memory.max by killing build process
+# groups instead of letting the kernel kill every task in the cgroup.
+#
+# Why: the pod has memory.swap.max=0 and memory.oom.group=1. Touching memory.max
+# is not "the biggest build dies" — the kernel kills the whole cgroup, i.e. all
+# tasks on that runner plus the daemon. HYP-47 measured that the real failure
+# mode under load is slowdown/hang *before* the ceiling, so this brake fires
+# well below memory.max and only ever kills the process groups that build-gate
+# started (recorded in $STATE_DIR/slot.N.pid). Agent sessions and the daemon
+# share the same cgroup and are intentionally never targeted.
+#
+# It cannot make the pod use less memory on its own: it buys the operator a
+# loud, bounded failure (one build killed) instead of a silent whole-pod kill.
+set -uo pipefail
+
+PCT=${PI_MEM_BRAKE_PCT:-85}
+INTERVAL=${PI_MEM_BRAKE_INTERVAL:-5}
+HOLD=${PI_MEM_BRAKE_HOLD_SECS:-20}
+TERM_GRACE=${PI_MEM_BRAKE_TERM_GRACE:-5}
+COOLDOWN=${PI_MEM_BRAKE_COOLDOWN:-30}
+STATE_DIR=${PI_BUILD_SLOT_DIR:-${HOME:-/tmp}/.pi-runner/build-slots}
+CG=${PI_MEM_BRAKE_CG:-/sys/fs/cgroup}
+LOG=${PI_MEM_BRAKE_LOG:-${HOME:-/tmp}/.pi-runner/memory-brake.log}
+
+log() {
+  mkdir -p "$(dirname "$LOG")" 2>/dev/null || true
+  printf '%s memory-brake %s\n' "$(date -u +%FT%TZ)" "$*" >>"$LOG" 2>/dev/null || true
+}
+
+read_file() { cat "$1" 2>/dev/null || true; }
+
+max=$(read_file "$CG/memory.max")
+case "$max" in
+  ''|max|*[!0-9]*)
+    log "action=disabled reason=no-cgroup-memory-max value=${max:-<unreadable>} cg=$CG"
+    exit 0
+    ;;
+esac
+[ "$max" -gt 0 ] 2>/dev/null || { log "action=disabled reason=zero-max"; exit 0; }
+
+threshold=$((max * PCT / 100))
+log "action=start pct=$PCT max=$max threshold=$threshold interval=${INTERVAL}s hold=${HOLD}s dir=$STATE_DIR"
+
+over=0
+while :; do
+  sleep "$INTERVAL"
+  cur=$(read_file "$CG/memory.current")
+  case "$cur" in ''|*[!0-9]*) continue ;; esac
+
+  if [ "$cur" -lt "$threshold" ]; then
+    if [ "$over" -ne 0 ]; then log "action=recovered current=$cur over_samples_reset=$over"; fi
+    over=0
+    continue
+  fi
+
+  over=$((over + 1))
+  [ $((over * INTERVAL)) -lt "$HOLD" ] && continue
+
+  pct_now=$((cur * 100 / max))
+  victims=0
+  killed=""
+  for pidfile in "$STATE_DIR"/slot.*.pid; do
+    [ -e "$pidfile" ] || continue
+    pid=$(head -n1 "$pidfile" 2>/dev/null | tr -dc '0-9')
+    [ -n "$pid" ] || continue
+    kill -TERM "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null
+    killed="$killed $pid"
+    victims=$((victims + 1))
+  done
+
+  if [ "$victims" -eq 0 ]; then
+    # Nothing build-gate started is running: the pressure comes from agent
+    # sessions themselves. Report it and leave them alone — killing sessions is
+    # the operator's call, and staying silent here would hide the real cause.
+    log "action=pressure-no-build current=$cur max=$max pct=$pct_now over=$((over * INTERVAL))s"
+    over=0
+    sleep "$COOLDOWN"
+    continue
+  fi
+
+  log "action=kill current=$cur max=$max pct=$pct_now over=$((over * INTERVAL))s victims=$victims pids=${killed# } signal=TERM"
+
+  for _ in $(seq 1 "$TERM_GRACE"); do
+    alive=0
+    for pid in $killed; do
+      kill -0 "-$pid" 2>/dev/null && alive=1
+    done
+    [ "$alive" -eq 0 ] && break
+    sleep 1
+  done
+  for pid in $killed; do
+    kill -0 "-$pid" 2>/dev/null && { kill -KILL "-$pid" 2>/dev/null && log "action=kill-9 pid=$pid"; }
+  done
+
+  over=0
+  sleep "$COOLDOWN"
+done

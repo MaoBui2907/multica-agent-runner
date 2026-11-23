@@ -136,19 +136,168 @@ Production should pin `sha-<short7>` or `vX.Y.Z`, never `latest`.
 
 ## 6. Apply and verify
 
-```bash
-kubectl apply -f deploy/k8s/pi-runner.yaml
+> **This file is not what production runs.** The live runners are three pods
+> named `multica-agent-0/1/2`, each with its own daemon identity and its own
+> runtime row; the ordinal naming implies a StatefulSet, which this file is not
+> (it describes a single-replica Deployment). Applying it as-is would create a
+> *second* workload. Until that is reconciled, apply the settings below to the
+> live workload and treat this file as the record of the values, not as the
+> object to `kubectl apply`.
 
-kubectl -n multica get events --sort-by=.lastTimestamp | tail
-kubectl -n multica logs -l app.kubernetes.io/name=multica-pi-runner -f
+Discover the live workload, then set the settings on it:
+
+```bash
+# 1. find it — do not assume the name in this file is the live one
+kubectl -n multica get sts,deploy
+kubectl -n multica get pods -l app.kubernetes.io/name=multica-pi-runner -o wide
+
+# 2. confirm which object owns a runner pod (this file cannot be trusted for it)
+pod=$(kubectl -n multica get pods -o name | grep -m1 -E 'agent-|pi-runner')
+kubectl -n multica get "$pod" -o jsonpath='{.metadata.ownerReferences[*].kind}/{.metadata.ownerReferences[*].name}{"\n"}'
+
+# 3. apply to that object (example: a StatefulSet named multica-agent)
+WL=statefulset/multica-agent    # <- from step 2
+kubectl -n multica set env "$WL" \
+  MULTICA_DAEMON_MAX_CONCURRENT_TASKS=8 \
+  PI_BUILD_SLOTS=2 PI_BUILD_WAIT_TIMEOUT=900 PI_MEM_BRAKE_PCT=85
+
+kubectl -n multica rollout status "$WL"
 ```
+
+A `set env` edit restarts the pods. That is expected: the daemon reads its
+concurrency at start, and the image must be rebuilt for the gate anyway (see
+§5 and §8). Do not set these by hand in the UI console without writing the same
+values here — that is exactly the drift described in §7.
+
+Verify inside a runner pod (read-only, changes nothing):
+
+```bash
+kubectl -n multica exec <pod> -- /usr/local/lib/pi-runner/verify-runner
+# or: kubectl -n multica cp runners/pi/verify-runner.sh <pod>:/tmp/ && kubectl -n multica exec <pod> -- sh /tmp/verify-runner.sh
+```
+
+It prints `memory.max`, `memory.peak`, oom counters, CPU throttling, whether the
+heavy-work gate is actually on `PATH`, gate slot wait, brake kills and aborted
+sessions, then `PASS` / `WARN` / `FAIL` per threshold (§9).
+
+Pod start-up should log, from `entrypoint.sh`:
+
+```
+[entrypoint] max_concurrent  = 8
+[entrypoint] build_gate      = slots=2 wait=900s on PATH=/usr/local/lib/pi-runner/gate-bin/npm
+[entrypoint] memory_brake    = pct=85 hold=20s
+```
+
+If you see `WARN: build_gate MISSING` or `WARN: memory_brake disabled`, the image
+is older than the manifest — rebuild before trusting the concurrency change.
 
 If the pod fails with `ImagePullBackOff`, the `ghcr-pull` secret is wrong or
 missing `read:packages`. If it fails with `permission_denied` while *pushing*
 from Actions, the package is not linked to the repository yet: open the
 package's settings and enable "Inherit access from source repository".
 
-## 7. Local checks
+## 7. Drift: `memory: 4Gi` in git vs 3 GiB in the cluster
+
+The live runners report `memory.max = 3221225472` = **3 GiB exactly**, while this
+manifest claimed `memory: 4Gi`. Anyone sizing concurrency from the file budgeted
+1 GiB per pod of RAM that never existed — that mismatch is why 20 concurrent
+tasks looked affordable on paper and why HYP-47 had to be measured against the
+real ceiling.
+
+Resolved in HYP-48 by declaring `memory: 3Gi` here, which is the measured truth.
+Wanting 4Gi for real (or 6 GiB, plan B of HYP-47) is a cluster change of
+3 × 1 GiB, not a one-line edit — decide it explicitly, then change both the
+cluster and this file in the same PR.
+
+How to not drift again:
+
+- the running value is whatever `kubectl -n multica get <workload> -o yaml`
+  shows; check it against this file whenever you touch either (§6, §9),
+- `verify-runner` prints `memory.max` — paste that number into the PR that
+  changes concurrency,
+- never edit env/resource values through the console without the same change in
+  git: the 8 vs 20 and 4Gi vs 3Gi gaps both came from console-side edits.
+
+## 8. Heavy-work gate and memory brake
+
+`MULTICA_DAEMON_MAX_CONCURRENT_TASKS` bounds concurrent *tasks*, not the heavy
+processes a task spawns. Measured (HYP-47): one pi session is ~20 MiB anonymous,
+but one `npm install next` adds ~386 MiB, a build tool-child keeps ~56 MiB, and
+the pod runs with `memory.oom.group=1` + `memory.swap.max=0` — touching
+`memory.max` kills **every task on that runner**, not just the build that
+overshot. At 8 concurrent tasks, 8 simultaneous heavy installs model at ~3.7 GiB
+> 3 GiB.
+
+Two mechanisms ship in the image, both configured by env in the manifest:
+
+| Mechanism | What it does | Knob |
+| --- | --- | --- |
+| `build-gate` | `npm`, `npx`, `yarn`, `corepack`, `pnpm`, `node-gyp`, `make`, `gcc`, `g++`, `cc`, `go`, `cargo`, `rustc`, `cmake` are symlinked into `/usr/local/lib/pi-runner/gate-bin`, first on `PATH`. At most `PI_BUILD_SLOTS` of them run at once, enforced with `flock` slots. Extra builds wait, then exit 75 with a clear message after `PI_BUILD_WAIT_TIMEOUT`. | `PI_BUILD_SLOTS` (default 2), `PI_BUILD_WAIT_TIMEOUT` (900 s) |
+| `memory-brake` | Samples the cgroup every 5 s. If usage stays above `PI_MEM_BRAKE_PCT` of `memory.max` for `PI_MEM_BRAKE_HOLD_SECS`, it TERM/KILLs the process group of the builds currently holding a gate slot — never an agent session, never the daemon. Turns a whole-pod OOMKill into one killed build. | `PI_MEM_BRAKE_PCT` (85), `PI_MEM_BRAKE_HOLD_SECS` (20) |
+
+The gate re-prepends itself in `/etc/profile.d/zz-pi-runner-gate.sh` because
+`/etc/profile` in this image overwrites `PATH`, which would otherwise let
+`bash -lc 'npm install'` skip the gate.
+
+Honest limits — do not read this as "heavy parallel builds are impossible now":
+
+- the gate only sees commands resolved through `PATH`. `node_modules/.bin/tsc`,
+  an absolute `/usr/local/bin/npm`, or a script that imports a bundler directly
+  bypasses it;
+- it caps **concurrency**, not the size of a single build: one `docker build`-like
+  step inside a task can still be large (memory-brake is the safety net);
+- `PI_BUILD_SLOTS=0` disables it (no image rebuild) — use as a quick rollback of
+  the gate alone if it starves legitimate work;
+- the brake kills the current builds when the pod is already near the ceiling;
+  that is data loss for those tasks (they see a killed build), which is why it is
+  a last resort below `memory.max` rather than the primary control.
+
+Both are covered by `runners/pi/test-build-gate.sh`, which asserts the semaphore
+actually caps peak concurrency (and runs as a build step in the image, so an
+image whose gate does not cap cannot be published):
+
+```bash
+bash runners/pi/test-build-gate.sh   # 21 assertions: cap at 1/2/3 slots, pass-through,
+                                    # timeout exit 75, exit-code propagation, brake kills only builds
+```
+
+## 9. Rollback and stop thresholds
+
+Roll back one line (restores the pre-change ceiling on the live workload; the
+pods restart and running tasks are lost — prefer a quiet window). Substitute the
+workload you found in §6 if it is not `statefulset/multica-agent`:
+
+```bash
+kubectl -n multica set env statefulset/multica-agent MULTICA_DAEMON_MAX_CONCURRENT_TASKS=20
+```
+
+Narrower variants, same shape:
+
+```bash
+# gate is queueing builds too aggressively (or a build tool misbehaves): keep concurrency, stop metering
+kubectl -n multica set env statefulset/multica-agent PI_BUILD_SLOTS=0
+# revert everything in git and reapply the recorded values
+ git revert <sha-of-this-pr>   # then re-run §6 with the previous values
+```
+
+Measure with `verify-runner` (§6) on each runner. Stop and roll back on any of:
+
+| Signal | Stop threshold | Why |
+| --- | --- | --- |
+| `oom_kill` / `oom_group_kill` in `memory.events` | **any** increment | `oom.group=1`: one kill wipes every task on the runner |
+| `memory.peak` | > 90% of `memory.max` (2.7 GiB) | the model says 8 heavy installs overshoot 3 GiB; peak is the leading indicator |
+| `memory.peak` sustained | 80–90% for a full working day | no headroom left for one more task |
+| **Hang** — tasks not finishing without any OOM | any task whose session duration passes the p90 of 993 s *and* pod memory > 75%, or `status=aborted` sessions appearing with no oom event | HYP-47: the real failure mode at 74% of the ceiling was slowdown/hang, not OOMKill. "No error in the log" is not evidence of health |
+| CPU throttling (`throttled_usec / usage_usec`) | > 15% | CPU was already the earlier bottleneck (0.39% → 1.03% throttling from 5 → 20 tasks); throttling hurts p90 long before RAM does |
+| `build-gate` slot wait p90 | > 900 s, or any `action=timeout` recurring | concurrency is above what the pod can actually serve; the queue is doing the limiting |
+| `memory-brake` kills | ≥ 1 in a day | the pod reached the brake zone; the ceiling is too close |
+
+Do not treat "no OOMKill seen" as success: in HYP-47 no level of the load test
+OOM-killed, while the harness session inside the pod hung and was cut by the
+tool watchdog. The pass criterion is `verify-runner` = PASS for 24 h of normal
+work plus one deliberate burst of 8 concurrent tasks.
+
+## 10. Local checks
 
 No docker and no root needed for the entrypoint behaviour test:
 
@@ -158,6 +307,8 @@ bash runners/pi/tests/entrypoint_test.sh   # 4 behaviour cases, stubs only
 shellcheck runners/pi/entrypoint.sh
 actionlint .github/workflows/build-pi-runner.yml
 kubeconform -strict -summary deploy/k8s/pi-runner.yaml
+bash runners/pi/test-build-gate.sh    # gate + brake behaviour, no cluster needed
+sh -n runners/pi/verify-runner.sh
 ```
 
 The `entrypoint-contract` job in `build-pi-runner.yml` runs the same test on
@@ -166,3 +317,6 @@ feature branch does not start the workflow. The `build` job declares
 `needs: entrypoint-contract`, so a change that silently re-introduces a
 required startup dependency fails CI before any image is built or pushed,
 release tags included.
+
+If `kubeconform`/`actionlint` are unavailable, at minimum confirm the manifest
+still parses (`kubectl apply --dry-run=client -f deploy/k8s/pi-runner.yaml`).

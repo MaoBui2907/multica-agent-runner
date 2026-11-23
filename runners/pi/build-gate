@@ -1,0 +1,165 @@
+#!/usr/bin/env bash
+# build-gate — bound the number of heavy build/install commands that may run at
+# the same time inside one runner pod.
+#
+# Why this exists: a pi session costs ~20 MiB of anonymous memory, but the
+# processes it spawns do not. A single `npm install next` measured +386 MiB
+# (HYP-47), and the pod has memory.oom.group=1 with memory.swap.max=0 — if the
+# cgroup touches memory.max the kernel kills *every* task on the runner, not
+# just the build that overshot. Raising MULTICA_DAEMON_MAX_CONCURRENT_TASKS to
+# 8/pod (HYP-48, plan A of HYP-47) is only safe if heavy children are capped
+# below that: the HYP-47 model puts 8 simultaneous heavy installs at ~3.7 GiB,
+# over the 3 GiB ceiling.
+#
+# How it works: this script is installed as a symlink (or copy) named after each
+# heavy tool in $PI_GATE_BIN_DIR, and that directory is put first on PATH by
+# entrypoint.sh. Calling `npm` therefore runs `build-gate npm ...`, which:
+#   1. resolves the real binary by scanning PATH and skipping this script,
+#   2. takes one of PI_BUILD_SLOTS flock semaphore slots,
+#   3. runs the real command in its own process group (so memory-brake can kill
+#      the whole build, and only the build),
+#   4. releases the slot when the build exits.
+#
+# Honest limits (documented in deploy/k8s/README.md, not hidden here):
+#   * it only sees commands resolved through PATH. A task that calls
+#     /usr/local/bin/npm or spawns a bundler from node_modules/.bin directly is
+#     not gated;
+#   * it bounds concurrency, not memory: it cannot stop one single build from
+#     being huge (memory-brake covers that failure mode);
+#   * PI_BUILD_SLOTS=0 disables it without rebuilding the image.
+#
+# Exit codes: 127 tool not found, 75 waited PI_BUILD_WAIT_TIMEOUT for a slot.
+set -uo pipefail
+
+SELF_NAME=$(basename "$0")
+SELF_PATH=$(readlink -f "$0" 2>/dev/null || printf '%s' "$0")
+SLOTS=${PI_BUILD_SLOTS:-2}
+WAIT_TIMEOUT=${PI_BUILD_WAIT_TIMEOUT:-900}
+STATE_DIR=${PI_BUILD_SLOT_DIR:-${HOME:-/tmp}/.pi-runner/build-slots}
+LOG=${PI_BUILD_GATE_LOG:-${HOME:-/tmp}/.pi-runner/build-gate.log}
+
+log() {
+  mkdir -p "$(dirname "$LOG")" 2>/dev/null || true
+  printf '%s build-gate %s\n' "$(date -u +%FT%TZ)" "$*" >>"$LOG" 2>/dev/null || true
+}
+
+usage() {
+  cat >&2 <<'EOF'
+usage: build-gate <command> [args...]
+
+Runs <command> under the per-pod heavy-work semaphore. Normally invoked
+implicitly: a symlink named after each heavy tool sits first on PATH, so
+`npm install` transparently becomes `build-gate npm install`.
+
+env:
+  PI_BUILD_SLOTS        number of allowed concurrent heavy commands (default 2, 0 = disabled)
+  PI_BUILD_WAIT_TIMEOUT seconds to wait for a slot before failing (default 900)
+  PI_BUILD_SLOT_DIR     semaphore state directory (default $HOME/.pi-runner/build-slots)
+  PI_BUILD_GATE_LOG     gate log file (default $HOME/.pi-runner/build-gate.log)
+EOF
+}
+
+# Resolve the real tool, skipping this script wherever it appears on PATH.
+resolve_real() {
+  local name=$1 dir cand
+  local IFS=:
+  for dir in $PATH; do
+    [ -n "$dir" ] || continue
+    cand="$dir/$name"
+    [ -x "$cand" ] || continue
+    [ -d "$cand" ] && continue
+    [ "$(readlink -f "$cand" 2>/dev/null)" = "$SELF_PATH" ] && continue
+    printf '%s\n' "$cand"
+    return 0
+  done
+  return 1
+}
+
+main() {
+  local name=$SELF_NAME
+  if [ "$name" = "build-gate" ]; then
+    case "${1:-}" in
+      -h|--help) usage; exit 0 ;;
+    esac
+    [ $# -ge 1 ] || { usage; exit 2; }
+    name=$1
+    shift
+  fi
+
+  local real
+  if ! real=$(resolve_real "$name"); then
+    echo "build-gate: '$name' not found on PATH (outside the gate)" >&2
+    exit 127
+  fi
+
+  # Pass-through paths: gate disabled, or already inside a slot. The second one
+  # matters — a gated `npm` routinely runs `node-gyp` -> `make`, and re-entering
+  # the semaphore there would deadlock two slots against each other.
+  if [ "${PI_BUILD_GATE_DISABLE:-0}" = "1" ] || [ -n "${PI_BUILD_GATE_HELD:-}" ] || ! [ "$SLOTS" -ge 1 ] 2>/dev/null; then
+    exec "$real" "$@"
+  fi
+
+  if ! command -v flock >/dev/null 2>&1; then
+    # Fail open, loudly: never make builds impossible because a tool is missing.
+    log "action=degraded reason=no-flock cmd=$name"
+    exec "$real" "$@"
+  fi
+
+  mkdir -p "$STATE_DIR" 2>/dev/null || {
+    log "action=degraded reason=no-state-dir dir=$STATE_DIR cmd=$name"
+    exec "$real" "$@"
+  }
+
+  local started=$SECONDS slot="" i
+  while :; do
+    for ((i = 1; i <= SLOTS; i++)); do
+      exec 9>>"$STATE_DIR/slot.$i.lock" || continue
+      if flock -n 9; then
+        slot=$i
+        break
+      fi
+      exec 9>&-
+    done
+    [ -n "$slot" ] && break
+    if ((SECONDS - started >= WAIT_TIMEOUT)); then
+      echo "build-gate: '$name' waited ${WAIT_TIMEOUT}s for one of ${SLOTS} heavy-work slots and gave up." >&2
+      echo "build-gate: another build/install is still running on this runner. Retry later or ask the operator to raise PI_BUILD_SLOTS." >&2
+      log "action=timeout cmd=$name waited=$((SECONDS - started))s slots=$SLOTS"
+      exit 75
+    fi
+    sleep 0.5
+  done
+
+  local waited=$((SECONDS - started))
+  log "action=acquire slot=$slot slots=$SLOTS cmd=$name pid=$$ waited=${waited}s"
+
+  printf 'pid=%s cmd=%s since=%s\n' "$$" "$name" "$(date -u +%FT%TZ)" >"$STATE_DIR/slot.$slot.owner" 2>/dev/null || true
+
+  # Own session/process group: memory-brake kills -PGID, i.e. this build tree
+  # only, never the daemon or an agent session.
+  # `9>&-` keeps the slot fd out of the build tree: a daemonised grandchild
+  # must not be able to inherit (and outlive) the slot lock after this script
+  # exits, which would leak a slot and block every later build.
+  PI_BUILD_GATE_HELD=1 setsid "$real" "$@" 9>&- &
+  local child=$!
+  printf '%s\n' "$child" >"$STATE_DIR/slot.$slot.pid" 2>/dev/null || true
+
+  # Clean up on every exit path (signal, error, normal) so a stale pid file can
+  # never point memory-brake at a recycled PID.
+  cleanup() {
+    rm -f "$STATE_DIR/slot.$slot.pid" "$STATE_DIR/slot.$slot.owner" 2>/dev/null || true
+  }
+  trap cleanup EXIT
+  trap 'kill -TERM -"$child" 2>/dev/null' TERM INT HUP
+  wait "$child"
+  local rc=$?
+  trap - TERM INT HUP
+
+  cleanup
+  trap - EXIT
+  exec 9>&-
+  log "action=release slot=$slot cmd=$name rc=$rc duration=$((SECONDS - started - waited))s"
+  exit $rc
+}
+
+main "$@"

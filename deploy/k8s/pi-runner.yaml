@@ -1,6 +1,10 @@
-# Sample k3s manifest for the private pi-runner image.
+# Reference k3s manifest for the private pi-runner image.
 #
-# This is a reference manifest only: it is NOT applied by CI.
+# Not applied by CI, and NOT the object that production currently runs: the live
+# runners are three pods named multica-agent-0/1/2, each with its own daemon
+# identity (that naming implies a StatefulSet, which this file is not). Treat
+# the values here as the source of truth for *settings*, not for workload shape
+# — see "Drift" in deploy/k8s/README.md before applying anything.
 # Create the Secrets out-of-band first, see deploy/k8s/README.md.
 apiVersion: v1
 kind: Namespace
@@ -45,6 +49,30 @@ spec:
                 secretKeyRef:
                   name: multica-runner
                   key: MULTICA_SERVER_URL
+            # Concurrency ceiling per pod (HYP-48 = plan A of HYP-47): 8 x 3 pods
+            # = 24 tasks cluster-wide. The measured peak was 5 concurrent pi
+            # sessions over the pod's whole 7h14m life, so 8 sits above real load
+            # without doubling RAM for a ceiling never reached. The previous
+            # out-of-band value 20 was unsafe: 8 heavy installs modelled at
+            # ~3.7 GiB > the 3 GiB limit, and with memory.oom.group=1 +
+            # memory.swap.max=0 the kernel kills the entire cgroup, i.e. every
+            # task on that runner. Raise this only together with PI_BUILD_SLOTS
+            # and the memory limit.
+            - name: MULTICA_DAEMON_MAX_CONCURRENT_TASKS
+              value: "8"
+            # Heavy build/install cap per pod (HYP-48). Default in the image is
+            # 2; pinned here so the operational value is reviewable in git.
+            # 2 x ~386 MiB (measured cost of one `npm install next`, HYP-47) still
+            # leaves room for 8 pi sessions at ~20 MiB anon each. Also mirrored
+            # in deploy/k8s/README.md -> "Heavy-work gate".
+            - name: PI_BUILD_SLOTS
+              value: "2"
+            - name: PI_BUILD_WAIT_TIMEOUT
+              value: "900"
+            # memory-brake fires at this % of the cgroup limit and kills the
+            # build process group only — never an agent session or the daemon.
+            - name: PI_MEM_BRAKE_PCT
+              value: "85"
           # Tokens stay files (entrypoint reads /run/secrets/git/multica-pat and
           # git-credential-multica reads /run/secrets/git/github-token),
           # never env vars.
@@ -58,7 +86,14 @@ spec:
               memory: 512Mi
             limits:
               cpu: "2"
-              memory: 4Gi
+              # 3Gi, not 4Gi: the live pods report memory.max=3221225472
+              # (3 GiB exactly) and HYP-47 measured memory.peak=1.55-2.3 GiB on
+              # that ceiling. The old 4Gi here never existed in the cluster, so
+              # anyone reading this file budgeted RAM that was not there. Going
+              # to 4Gi for real means changing every runner pod in the cluster
+              # (3 x 1 GiB extra), which is plan B of HYP-47 and a separate
+              # decision — not a one-line edit here.
+              memory: 3Gi
           securityContext:
             allowPrivilegeEscalation: false
             capabilities:
