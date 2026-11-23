@@ -2,7 +2,6 @@
 set -euo pipefail
 
 : "${MULTICA_SERVER_URL:?MULTICA_SERVER_URL is required}"
-: "${MULTICA_WORKSPACE_SLUG:?MULTICA_WORKSPACE_SLUG is required}"
 
 PAT_FILE=/run/secrets/git/multica-pat
 GH_TOKEN_FILE=/run/secrets/git/github-token
@@ -43,9 +42,11 @@ fi
 
 multica auth status >/dev/null 2>&1 || die "auth failed (kiểm tra PAT / server URL)"
 
-# ── 2. Chọn workspace ───────────────────────────────────────
-multica workspace switch "$MULTICA_WORKSPACE_SLUG" \
-  || die "cannot switch to workspace '$MULTICA_WORKSPACE_SLUG' (multica workspace list)"
+# ── 2. Workspace ────────────────────────────────────────────
+# Không chọn workspace ở đây: một runner phục vụ mọi workspace mà PAT thấy.
+# Daemon tự gọi ListWorkspaces và đăng ký runtime cho từng workspace (lúc start
+# và định kỳ), còn mỗi run được daemon set sẵn MULTICA_WORKSPACE_ID — nên
+# container không cần (và không nên) gắn với một workspace mặc định.
 
 # ── 3. Git identity + credential (không cần gh) ─────────────
 if [ -r "$GH_TOKEN_FILE" ] || [ -n "${GITHUB_TOKEN:-}" ]; then
@@ -60,8 +61,11 @@ else
 fi
 
 # ── 4. In cấu hình để dễ debug ──────────────────────────────
+# Best-effort: chỉ để quan sát, lệnh fail thì log WARN rồi đi tiếp (không die).
+ws_count=$(multica workspace list --output json 2>/dev/null | jq 'length' 2>/dev/null) \
+  || log "WARN: không liệt kê được workspace (PAT-scoped) — daemon vẫn tự đồng bộ"
 log "server          = $MULTICA_SERVER_URL"
-log "workspace       = $MULTICA_WORKSPACE_SLUG"
+log "workspaces      = ${ws_count:-unknown} (PAT-scoped)"
 log "workspaces_root = $WS_ROOT"
 log "max_concurrent  = ${MULTICA_DAEMON_MAX_CONCURRENT_TASKS:-<default 20>}"
 
