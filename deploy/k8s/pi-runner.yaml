@@ -45,11 +45,6 @@ spec:
                 secretKeyRef:
                   name: multica-runner
                   key: MULTICA_SERVER_URL
-            - name: MULTICA_WORKSPACE_SLUG
-              valueFrom:
-                secretKeyRef:
-                  name: multica-runner
-                  key: MULTICA_WORKSPACE_SLUG
           # Tokens stay files (entrypoint reads /run/secrets/git/multica-pat and
           # git-credential-multica reads /run/secrets/git/github-token),
           # never env vars.

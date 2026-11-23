@@ -21,6 +21,20 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  entrypoint-contract:
+    name: Entrypoint contract
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # Thuần bash + stub, không cần build image: bắt lỗi "container chỉ start
+      # được khi có thêm biến phụ thuộc môi trường" trước khi tốn 30 phút build.
+      - name: Behaviour test — start cần đúng MULTICA_SERVER_URL + PAT
+        shell: bash
+        run: bash runners/pi/tests/entrypoint_test.sh
+
   build:
     name: Build and push
     runs-on: ubuntu-latest

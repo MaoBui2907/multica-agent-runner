@@ -11,14 +11,46 @@ kubectl create namespace multica --dry-run=client -o yaml | kubectl apply -f -
 
 ## 2. Runtime config Secret
 
-`runners/pi/entrypoint.sh` requires these two variables and refuses to start
-without them.
+`runners/pi/entrypoint.sh` requires exactly **one** variable, `MULTICA_SERVER_URL`,
+and refuses to start without it. Nothing else in the container is
+workspace-specific.
+
+**One runner serves every workspace the Multica PAT can see.** On start and
+then every 30 minutes the daemon calls `ListWorkspaces`, registers a runtime for
+each workspace it is not tracking yet, and drops the ones the PAT no longer
+reaches. Inside a run the daemon has already exported `MULTICA_WORKSPACE_ID`, so
+the CLI in that run is scoped correctly on its own. The container therefore
+carries **no workspace slug and no default workspace** — neither in `env` nor in
+the Secret.
 
 ```bash
 kubectl -n multica create secret generic multica-runner \
-  --from-literal=MULTICA_SERVER_URL=https://multica.example.com \
-  --from-literal=MULTICA_WORKSPACE_SLUG=my-workspace
+  --from-literal=MULTICA_SERVER_URL=https://multica.example.com
 ```
+
+Upgrading an existing cluster: the old `env` key is no longer read, so delete it
+from the Secret while rolling out the new image.
+
+### Choosing a workspace for a manual CLI command
+
+A `kubectl exec` shell has no run context, so scope it explicitly — either the
+flag or the env var works:
+
+```bash
+# workspace list spans every workspace the token can see — use it to find ids
+kubectl -n multica exec -it deploy/multica-pi-runner -- multica workspace list
+
+# then scope a workspace-scoped command explicitly, by flag…
+kubectl -n multica exec -it deploy/multica-pi-runner -- \
+  multica issue list --workspace-id <workspace-id>
+
+# …or by env var
+kubectl -n multica exec -it deploy/multica-pi-runner -- \
+  env MULTICA_WORKSPACE_ID=<workspace-id> multica issue list
+```
+
+Inside an agent run you never need this: the daemon sets `MULTICA_WORKSPACE_ID`
+from the task.
 
 ## 3. Git Secret (`/run/secrets/git/`)
 
@@ -118,7 +150,16 @@ package's settings and enable "Inherit access from source repository".
 
 ## 7. Local checks
 
+No docker and no root needed for the entrypoint behaviour test:
+
 ```bash
+bash -n runners/pi/entrypoint.sh
+bash runners/pi/tests/entrypoint_test.sh   # 4 behaviour cases, stubs only
+shellcheck runners/pi/entrypoint.sh
 actionlint .github/workflows/build-pi-runner.yml
 kubeconform -strict -summary deploy/k8s/pi-runner.yaml
 ```
+
+The `entrypoint-contract` job in `build-pi-runner.yml` runs the same test on
+every push, so a change that silently re-introduces a required startup
+dependency fails CI before an image is built.
