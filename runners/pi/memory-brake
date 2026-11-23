@@ -7,14 +7,36 @@
 # tasks on that runner plus the daemon. HYP-47 measured that the real failure
 # mode under load is slowdown/hang *before* the ceiling, so this brake fires
 # well below memory.max and only ever kills the process groups that build-gate
-# started (recorded in $STATE_DIR/slot.N.pid). Agent sessions and the daemon
+# started (recorded in $STATE_DIR/slot.N.record). Agent sessions and the daemon
 # share the same cgroup and are intentionally never targeted.
+#
+# The metric is WORKING SET, not memory.current (HYP-49 MAJOR-2):
+#   working_set = memory.current - inactive_file
+# memory.current counts page cache the kernel reclaims by itself; it never
+# causes an OOMKill. Measured on a healthy 3 GiB runner: memory.current 1.29 GB
+# (40%) of which inactive_file was 841 MB — i.e. ~65% of the old metric was
+# reclaimable, so an 85% threshold on memory.current left barely 45 points of
+# real margin and killed legitimate builds when a task merely read big files.
+# working set is the metric k8s itself uses to decide eviction.
+# Set PI_MEM_BRAKE_METRIC=anon to brake on anonymous memory only, or
+# PI_MEM_BRAKE_METRIC=current for the pre-HYP-49 behaviour (not recommended).
+#
+# The kill is by PROCESS GROUP, and the record is only trusted after checking it
+# still names the same process (HYP-49 MAJOR-1 + MINOR-4):
+#   * the leader recorded by build-gate may already be gone while its children
+#     still run (setsid + SIGKILLed wrapper). Scanning /proc for members of that
+#     pgid makes those children killable: `kill -TERM -PGID` works without the
+#     leader.
+#   * a pid number can be recycled onto an unrelated process. slot-record.sh
+#     verifies pgid == pid AND the starttime recorded at build start; a mismatch
+#     means the record is stale, and stale records are logged, never killed.
 #
 # It cannot make the pod use less memory on its own: it buys the operator a
 # loud, bounded failure (one build killed) instead of a silent whole-pod kill.
 set -uo pipefail
 
 PCT=${PI_MEM_BRAKE_PCT:-85}
+METRIC=${PI_MEM_BRAKE_METRIC:-working_set}
 INTERVAL=${PI_MEM_BRAKE_INTERVAL:-5}
 HOLD=${PI_MEM_BRAKE_HOLD_SECS:-20}
 TERM_GRACE=${PI_MEM_BRAKE_TERM_GRACE:-5}
@@ -30,6 +52,35 @@ log() {
 
 read_file() { cat "$1" 2>/dev/null || true; }
 
+# memory.stat key (KiB-free: cgroup v2 reports bytes).
+stat_bytes() { # $1 = key in memory.stat
+  awk -v k="$1" '$1 == k { print $2; exit }' "$CG/memory.stat" 2>/dev/null
+}
+
+case "$METRIC" in
+  working_set|anon|current) ;;
+  *)
+    log "action=disabled reason=bad-metric value=$METRIC (expected working_set, anon or current)"
+    exit 0
+    ;;
+esac
+
+# Sourced next to this script; provides proc_pgid/proc_starttime/pgid_members/
+# slot_record_load/slot_owner_state/slot_record_file.
+LIB=$(dirname "$(readlink -f "$0" 2>/dev/null || printf '%s' "$0")")/slot-record.sh
+if [ -r "$LIB" ]; then
+  # shellcheck source=slot-record.sh
+  . "$LIB" 2>/dev/null || true
+fi
+for fn in proc_pgid proc_starttime pgid_members slot_record_load slot_owner_state slot_record_file; do
+  if ! declare -f "$fn" >/dev/null 2>&1; then
+    # Without these a kill could hit a recycled pid or miss an orphan entirely.
+    # Fail closed (do not kill), loudly: the operator must see why.
+    log "action=disabled reason=no-slot-record-lib lib=$LIB missing=$fn"
+    exit 0
+  fi
+done
+
 max=$(read_file "$CG/memory.max")
 case "$max" in
   ''|max|*[!0-9]*)
@@ -40,16 +91,71 @@ esac
 [ "$max" -gt 0 ] 2>/dev/null || { log "action=disabled reason=zero-max"; exit 0; }
 
 threshold=$((max * PCT / 100))
-log "action=start pct=$PCT max=$max threshold=$threshold interval=${INTERVAL}s hold=${HOLD}s dir=$STATE_DIR"
+
+# A cgroup v2 pod always has memory.stat. If it is missing (cgroup v1 host, or a
+# broken mount), working set and anon cannot be computed at all, and the only
+# remaining number is memory.current — the metric that counts reclaimable page
+# cache and killed healthy builds (HYP-49 MAJOR-2). Keep the safety net (the
+# whole-cgroup OOMKill it exists to prevent is worse than one killed build) but
+# say loudly, once, that the pod is on the degraded metric so the log explains
+# any kill an operator cannot reproduce from `working_set` numbers.
+metric_effective=$METRIC
+if [ -z "$(stat_bytes inactive_file)" ] && [ -z "$(stat_bytes anon)" ]; then
+  metric_effective=current
+  log "action=degraded reason=no-memory-stat requested=$METRIC using=current (memory.stat unreadable: working set cannot be computed; a kill here is NOT page-cache-aware)"
+fi
+
+log "action=start pct=$PCT metric=$metric_effective max=$max threshold=$threshold interval=${INTERVAL}s hold=${HOLD}s dir=$STATE_DIR"
+
+# One sample of the chosen metric. Echoes "<value> <current> <inactive_file>
+# <working_set>"; returns 1 when memory.current itself is unreadable.
+sample() {
+  local cur inactive ws value
+  cur=$(read_file "$CG/memory.current")
+  case "$cur" in ''|*[!0-9]*) return 1 ;; esac
+  inactive=$(stat_bytes inactive_file)
+  case "$inactive" in ''|*[!0-9]*) inactive=0 ;; esac
+  ws=$((cur - inactive))
+  [ "$ws" -lt 0 ] && ws=0
+  case "$METRIC" in
+    anon)
+      value=$(stat_bytes anon)
+      case "$value" in ''|*[!0-9]*) value=0 ;; esac
+      ;;
+    current) value=$cur ;;
+    *) value=$ws ;;
+  esac
+  # Degraded fallback (no memory.stat): there is no inactive_file to subtract,
+  # so working set would silently equal current. Use current and let the start
+  # log say the metric is degraded.
+  [ "$metric_effective" = "current" ] && value=$cur
+  printf '%s %s %s %s\n' "$value" "$cur" "$inactive" "$ws"
+}
+
+# Build process groups recorded by build-gate. Echoes "<pid> <state>" per record
+# and reports "absent" slots as nothing at all; stale records are logged by the
+# caller so the reason a slot is not killed is visible in the log.
+list_records() {
+  local rec pid
+  for rec in "$STATE_DIR"/slot.*.record; do
+    [ -e "$rec" ] || continue
+    slot_record_load "$rec" 2>/dev/null || continue
+    pid=$REC_PID
+    [ -n "$pid" ] || continue
+    printf '%s %s %s\n' "$pid" "$(slot_owner_state "$pid" "$REC_STARTTIME")" "$(basename "$rec")"
+  done
+}
 
 over=0
 while :; do
   sleep "$INTERVAL"
-  cur=$(read_file "$CG/memory.current")
-  case "$cur" in ''|*[!0-9]*) continue ;; esac
+  read -r value cur inactive ws <<<"$(sample)" || continue
+  case "$value" in ''|*[!0-9]*) continue ;; esac
 
-  if [ "$cur" -lt "$threshold" ]; then
-    if [ "$over" -ne 0 ]; then log "action=recovered current=$cur over_samples_reset=$over"; fi
+  if [ "$value" -lt "$threshold" ]; then
+    if [ "$over" -ne 0 ]; then
+      log "action=recovered metric=$metric_effective value=$value current=$cur inactive_file=$inactive working_set=$ws max=$max pct=$((value * 100 / max)) over_samples_reset=$over"
+    fi
     over=0
     continue
   fi
@@ -57,38 +163,46 @@ while :; do
   over=$((over + 1))
   [ $((over * INTERVAL)) -lt "$HOLD" ] && continue
 
-  pct_now=$((cur * 100 / max))
+  pct_now=$((value * 100 / max))
   victims=0
   killed=""
-  for pidfile in "$STATE_DIR"/slot.*.pid; do
-    [ -e "$pidfile" ] || continue
-    pid=$(head -n1 "$pidfile" 2>/dev/null | tr -dc '0-9')
-    [ -n "$pid" ] || continue
-    # PID-reuse guard: only kill when $pid is still a process-group leader
-    # (build-gate starts every build with setsid, so pgid == pid). A recycled
-    # PID would have some other pgid, and killing -PID would then take an
-    # unrelated group with it.
-    pgid=$(awk '{print $5}' "/proc/$pid/stat" 2>/dev/null)
-    if [ "$pgid" != "$pid" ]; then
-      log "action=skip-reused-pid pid=$pid pgid=${pgid:-gone} file=$pidfile"
-      continue
-    fi
-    kill -TERM "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null
-    killed="$killed $pid"
-    victims=$((victims + 1))
-  done
+  skipped=""
+  while read -r pid state recname; do
+    [ -n "${pid:-}" ] || continue
+    case "$state" in
+      live|orphan-live)
+        # Kill the whole process group: covers the case where the recorded
+        # leader already exited but its children still hold the memory.
+        if kill -TERM "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null; then
+          killed="$killed $pid"
+          victims=$((victims + 1))
+        fi
+        ;;
+      recycled)
+        # pid exists but is not our build (different starttime / not a group
+        # leader). Killing -PID here would take an unrelated process group.
+        log "action=skip-reused-pid pid=$pid file=$STATE_DIR/$recname reason=starttime-or-pgid-mismatch"
+        skipped="$skipped $pid"
+        ;;
+      *)
+        # gone / legacy: the build is over, or this image cannot verify it.
+        [ "$state" = "legacy-live" ] &&
+          log "action=skip-legacy-record pid=$pid file=$STATE_DIR/$recname reason=no-starttime-in-record"
+        ;;
+    esac
+  done <<<"$(list_records)"
 
   if [ "$victims" -eq 0 ]; then
     # Nothing build-gate started is running: the pressure comes from agent
     # sessions themselves. Report it and leave them alone — killing sessions is
     # the operator's call, and staying silent here would hide the real cause.
-    log "action=pressure-no-build current=$cur max=$max pct=$pct_now over=$((over * INTERVAL))s"
+    log "action=pressure-no-build metric=$metric_effective value=$value current=$cur inactive_file=$inactive working_set=$ws max=$max pct=$pct_now over=$((over * INTERVAL))s skipped=${skipped# }"
     over=0
     sleep "$COOLDOWN"
     continue
   fi
 
-  log "action=kill current=$cur max=$max pct=$pct_now over=$((over * INTERVAL))s victims=$victims pids=${killed# } signal=TERM"
+  log "action=kill metric=$metric_effective value=$value current=$cur inactive_file=$inactive working_set=$ws max=$max pct=$pct_now over=$((over * INTERVAL))s victims=$victims pgids=${killed# } signal=TERM"
 
   for _ in $(seq 1 "$TERM_GRACE"); do
     alive=0
@@ -99,7 +213,7 @@ while :; do
     sleep 1
   done
   for pid in $killed; do
-    kill -0 "-$pid" 2>/dev/null && { kill -KILL "-$pid" 2>/dev/null && log "action=kill-9 pid=$pid"; }
+    kill -0 "-$pid" 2>/dev/null && { kill -KILL "-$pid" 2>/dev/null && log "action=kill-9 pgid=$pid"; }
   done
 
   over=0

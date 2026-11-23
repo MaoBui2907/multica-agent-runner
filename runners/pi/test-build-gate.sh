@@ -4,7 +4,13 @@
 # These run unprivileged (uid 1000) on any Linux host with bash + flock; no
 # container, no Kubernetes, no cluster. They assert behaviour, not "it ran":
 # peak observed concurrency, pass-through paths, timeout exit code, exit-code
-# propagation, and that memory-brake kills only build process groups.
+# propagation, and that memory-brake kills only the build process groups.
+#
+# The suite is mutation-checked: every assert added for HYP-49 was verified to
+# fail when its fix is reverted (see the PR comment for the exact mutants). In
+# particular the SIGKILL case below reproduces the measured hole — with
+# PI_BUILD_SLOTS=1 a killed wrapper must not let a second build run beside the
+# orphaned first one.
 set -uo pipefail
 
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -17,6 +23,20 @@ pass=0 fail=0
 ok()   { printf 'ok   %s\n' "$*"; pass=$((pass + 1)); }
 bad()  { printf 'FAIL %s\n' "$*"; fail=$((fail + 1)); }
 check(){ if eval "$2"; then ok "$1"; else bad "$1 [$2]"; fi; }
+
+# Field access on /proc/<pid>/stat, same rules as slot-record.sh (comm may hold
+# spaces, so cut everything through the last ') '). Field N of the kernel's
+# numbering is $((N-2)) in the tail.
+stat_field() { # pid tail-position
+  local l want=$2
+  l=$(< "/proc/$1/stat") 2>/dev/null || return 1
+  l=${l##*) }
+  # shellcheck disable=SC2086
+  set -- $l
+  printf '%s' "${!want}"
+}
+pgid_of()      { stat_field "$1" 3; }    # kernel field 5
+starttime_of() { stat_field "$1" 20; }   # kernel field 22
 
 # ── harness: a fake heavy tool + a gate-bin dir that shadows it ─────────────
 REALBIN=$WORK/realbin
@@ -49,6 +69,14 @@ run_slots() { # $1=slots $2=jobs
   wait
 }
 
+# fake cgroup writer: current, inactive_file, anon (bytes)
+write_cg() { # $1=dir $2=current $3=inactive_file $4=anon
+  mkdir -p "$1"
+  printf '%s\n' "$2" >"$1/memory.current"
+  printf 'anon %s\nfile %s\ninactive_anon 0\ninactive_file %s\nactive_file 0\n' \
+    "$4" "$3" "$3" >"$1/memory.stat"
+}
+
 # ── 1. the cap actually binds ───────────────────────────────────────────────
 run_slots 2 6
 check "slots=2 with 6 jobs never exceeds 2 concurrent" "[ $(peak_concurrency $WORK/trace.2.6) -eq 2 ]"
@@ -62,19 +90,37 @@ check "slots=1 serialises 4 jobs to peak 1"            "[ $(peak_concurrency $WO
 run_slots 3 6
 check "slots=3 with 6 jobs peaks at 3"                 "[ $(peak_concurrency $WORK/trace.3.6) -eq 3 ]"
 
-: # ── 2. pass-through paths must not serialise anything ──────────────────────
-: >"$WORK/gate.log"
+# ── 2. pass-through paths must not serialise anything ──────────────────────
 : >"$WORK/gate.log"
 run_slots 0 3
 check "PI_BUILD_SLOTS=0 disables the gate (peak 3)"    "[ $(peak_concurrency $WORK/trace.0.3) -eq 3 ]"
 check "disabled gate logs no acquire"                  "! grep -q 'action=acquire' $WORK/gate.log"
-: >"$WORK/gate.log"
 
-: >"$WORK/trace.nested"
-export HEAVY_TRACE=$WORK/trace.nested PATH=$GATEBIN:$REALBIN:/usr/bin:/bin \
-       PI_BUILD_SLOT_DIR=$WORK/slots PI_BUILD_GATE_LOG=$WORK/gate.log HEAVY_SLEEP=0
-PI_BUILD_GATE_HELD=1 heavytool
-check "PI_BUILD_GATE_HELD=1 re-enters without a slot" "[ $(grep -c enter $WORK/trace.nested) -eq 1 ]"
+# PI_BUILD_GATE_HELD must skip the semaphore *with the gate really on*.
+# HYP-49 MINOR-1: the old version of this assert ran after run_slots 0 3, so
+# PI_BUILD_SLOTS=0 was still exported and the gate was already disabled — the
+# assert passed with the guard deleted. Now: gate enabled (SLOTS=1), its single
+# slot held by another build, and the held command must run *without* waiting.
+# Guard present -> immediate pass-through; guard removed -> waits for the slot
+# and exits 75 inside PI_BUILD_WAIT_TIMEOUT.
+export PATH=$GATEBIN:$REALBIN:/usr/bin:/bin PI_BUILD_SLOTS=1 \
+       PI_BUILD_SLOT_DIR=$WORK/slots-held PI_BUILD_GATE_LOG=$WORK/gate-held.log \
+       HEAVY_TRACE=$WORK/trace.held HEAVY_SLEEP=3
+: >"$HEAVY_TRACE"
+: >"$WORK/gate-held.log"
+heavytool & holder=$!        # occupies the only slot
+sleep 0.7
+# HEAVY_SLEEP=0 for the nested call: this assert measures *waiting for a slot*,
+# not how long the tool itself runs.
+held_start=$SECONDS
+HEAVY_SLEEP=0 PI_BUILD_GATE_HELD=1 PI_BUILD_WAIT_TIMEOUT=5 heavytool
+held_rc=$?
+held_elapsed=$((SECONDS - held_start))
+wait "$holder" 2>/dev/null
+check "PI_BUILD_GATE_HELD=1 runs with the gate enabled (rc=0)"  "[ $held_rc -eq 0 ]"
+check "PI_BUILD_GATE_HELD=1 does not queue for a slot"          "[ $held_elapsed -lt 2 ]"
+check "nested pass-through took no slot (no acquire in its window)" \
+      "[ $(grep -c 'action=acquire' $WORK/gate-held.log) -eq 1 ]"
 
 # ── 2b. no slot leak when a build leaves a grandchild behind ─────────────
 cat >"$REALBIN/daemoniser" <<'EOF'
@@ -87,7 +133,8 @@ chmod +x "$REALBIN/daemoniser"
 ln -sfn "$GATE" "$GATEBIN/daemoniser"
 : >"$WORK/gate.log"
 export PATH=$GATEBIN:$REALBIN:/usr/bin:/bin PI_BUILD_SLOTS=1 \
-       PI_BUILD_SLOT_DIR=$WORK/slots-leak PI_BUILD_GATE_LOG=$WORK/gate.log
+       PI_BUILD_SLOT_DIR=$WORK/slots-leak PI_BUILD_GATE_LOG=$WORK/gate.log \
+       HEAVY_SLEEP=0
 daemoniser >/dev/null 2>&1
 start=$SECONDS
 timeout 10 env PI_BUILD_WAIT_TIMEOUT=3 heavytool
@@ -110,11 +157,15 @@ export PATH=$GATEBIN:$REALBIN:/usr/bin:/bin PI_BUILD_SLOTS=1 \
        HEAVY_SLEEP=3 HEAVY_TRACE=/dev/null
 heavytool & gate_bg=$!
 sleep 1
-pidf=$(ls "$WORK/slots-pgid"/slot.*.pid 2>/dev/null | head -n1)
-rec=$(tr -dc '0-9' <"$pidf" 2>/dev/null)
-pgid=$(awk '{print $5}' "/proc/$rec/stat" 2>/dev/null)
+pidf=$(ls "$WORK/slots-pgid"/slot.*.record 2>/dev/null | head -n1)
+rec=$(sed -n 's/^pid=//p' "$pidf" 2>/dev/null)
+rec_st=$(sed -n 's/^starttime=//p' "$pidf" 2>/dev/null)
+pgid=$(pgid_of "$rec" 2>/dev/null)
+st_now=$(starttime_of "$rec" 2>/dev/null)
 check "gate records the build's process-group leader" "[ -n '$rec' ] && [ '$rec' = '$pgid' ]"
+check "gate records the leader's starttime (field 22)" "[ -n '$rec_st' ] && [ '$rec_st' = '$st_now' ]"
 wait "$gate_bg" 2>/dev/null
+check "record is removed once the build exited"        "[ ! -e '$pidf' ]"
 
 # ── 3. exit code propagation and missing tool ──────────────────────────────
 export PATH=$GATEBIN:$REALBIN:/usr/bin:/bin PI_BUILD_SLOT_DIR=$WORK/slots \
@@ -136,59 +187,243 @@ check "waiting past PI_BUILD_WAIT_TIMEOUT exits 75"    "[ $rc -eq 75 ]"
 check "timeout message names the slots and the remedy" "printf '%s' \"\$out\" | grep -q 'heavy-work slots' && printf '%s' \"\$out\" | grep -q 'PI_BUILD_SLOTS'"
 check "timeout is logged"                              "grep -q 'action=timeout' $WORK/gate.log"
 
-# ── 5. memory-brake: fires on the threshold, kills only the build group ────
+# ── 5. MAJOR-1: SIGKILL of the wrapper must not open the cap ───────────────
+# Reproduces the HYP-49 repro exactly: SLOTS=1, build A orphaned by a SIGKILLed
+# wrapper (the tool-watchdog path), then build B asks for the slot. Before the
+# fix: flock is released by the kernel, B is granted the slot, and peak
+# concurrency becomes 2. After: the durable record keeps the slot closed and B
+# times out; the brake can still find and kill the orphan A.
+SL=$WORK/slots-sigkill
+export PATH=$GATEBIN:$REALBIN:/usr/bin:/bin PI_BUILD_SLOTS=1 \
+       PI_BUILD_SLOT_DIR=$SL PI_BUILD_GATE_LOG=$WORK/gate-sigkill.log \
+       HEAVY_TRACE=$WORK/trace.sigkill HEAVY_SLEEP=25
+: >"$HEAVY_TRACE"
+: >"$WORK/gate-sigkill.log"
+# build A runs in its own session, exactly like an agent session under the gate
+setsid env PATH="$PATH" PI_BUILD_SLOTS=1 PI_BUILD_SLOT_DIR="$SL" \
+  PI_BUILD_GATE_LOG="$WORK/gate-sigkill.log" HEAVY_TRACE="$HEAVY_TRACE" \
+  HEAVY_SLEEP=25 heavytool &
+wrapper=$!
+sleep 1.2
+recA=$(sed -n 's/^pid=//p' "$SL/slot.1.record" 2>/dev/null)
+stA=$(sed -n 's/^starttime=//p' "$SL/slot.1.record" 2>/dev/null)
+kill -9 -"$wrapper" 2>/dev/null      # SIGKILL the wrapper's whole process group
+wait "$wrapper" 2>/dev/null || true
+sleep 0.7
+check "SIGKILL leaves the build alive (setsid survives the group kill)" "kill -0 $recA 2>/dev/null"
+check "kernel released the flock after SIGKILL"                        "flock -n '$SL/slot.1.lock' true"
+check "record survived the SIGKILL (durable pointer)"                  "[ -s '$SL/slot.1.record' ] && [ '$(sed -n 's/^pid=//p' "$SL/slot.1.record")' = '$recA' ]"
+
+# build B asks for the only slot. It must NOT run beside A: either it waits and
+# exits 75, or it waits until A is gone. What it must never do is enter while A
+# is inside.
+B_start=$SECONDS
+PI_BUILD_WAIT_TIMEOUT=3 heavytool 2>/dev/null
+B_rc=$?
+B_elapsed=$((SECONDS - B_start))
+check "after SIGKILL, B is refused the slot (exit 75)"  "[ $B_rc -eq 75 ]"
+check "…and it waited for the timeout, not failed instantly" "[ $B_elapsed -ge 3 ]"
+check "peak concurrency after SIGKILL stays <= PI_BUILD_SLOTS (1)" \
+      "[ $(peak_concurrency $WORK/trace.sigkill) -eq 1 ]"
+check "B never entered the critical section"            "[ $(grep -c enter $WORK/trace.sigkill) -eq 1 ]"
+check "gate logged action=slot-held, not a silent grant" "grep -q 'action=slot-held' $WORK/gate-sigkill.log"
+check "the orphan's pid was not overwritten by B"       "[ '$(sed -n 's/^pid=//p' "$SL/slot.1.record")' = '$recA' ]"
+
+# the brake must reach an orphan whose wrapper no longer exists
+write_cg "$WORK/cg-sigkill" 900000 1000 880000
+printf '%s\n' 1000000 >"$WORK/cg-sigkill/memory.max"
+PI_MEM_BRAKE_CG=$WORK/cg-sigkill PI_MEM_BRAKE_PCT=85 PI_MEM_BRAKE_INTERVAL=1 \
+PI_MEM_BRAKE_HOLD_SECS=1 PI_MEM_BRAKE_COOLDOWN=1 PI_MEM_BRAKE_TERM_GRACE=2 \
+PI_BUILD_SLOT_DIR=$SL PI_MEM_BRAKE_LOG=$WORK/brake-sigkill.log \
+timeout 10 "$BRAKE" >/dev/null 2>&1
+check "brake killed the orphaned build group"           "! kill -0 $recA 2>/dev/null"
+check "brake logged the kill with the group id"         "grep -q 'action=kill .*pgids=$recA' $WORK/brake-sigkill.log"
+
+# with the group gone the next build gets the slot (record reclaimed, not leaked)
+: >"$HEAVY_TRACE"
+HEAVY_SLEEP=1 PI_BUILD_WAIT_TIMEOUT=5 heavytool
+check "slot is usable again once the orphan group is dead" "[ $? -eq 0 ] && grep -q 'action=reclaim slot=1 state=gone' $WORK/gate-sigkill.log"
+
+# ── 5b. leader dead, children alive: still killable by pgid ───────────────
+# A build that daemonises a child in its own process group, then exits with the
+# child still running. `kill -TERM -PID` must reach the child even though the
+# recorded leader is gone (HYP-49 MAJOR-1 point 2).
+ORPH=$WORK/slots-orphan-leader
+mkdir -p "$ORPH"
+cat >"$REALBIN/leaver" <<'EOF'
+#!/usr/bin/env bash
+# keeps a child in our process group, then exits: the leader dies first
+sleep "${HEAVY_SLEEP:-30}" &
+printf '%s\n' "$!" >"$CHILD_PIDFILE"
+exit 0
+EOF
+chmod +x "$REALBIN/leaver"
+ln -sfn "$GATE" "$GATEBIN/leaver"
+CHILD_PIDFILE=$WORK/orphan.child
+export CHILD_PIDFILE
+setsid env PATH="$PATH" PI_BUILD_SLOTS=1 PI_BUILD_SLOT_DIR="$ORPH" \
+  PI_BUILD_GATE_LOG=$WORK/gate-orphan.log HEAVY_SLEEP=30 \
+  leaver >/dev/null 2>&1 &
+leader_wrapper=$!
+sleep 1.2
+orph_child=$(cat "$CHILD_PIDFILE" 2>/dev/null)
+recO=$(sed -n 's/^pid=//p' "$ORPH"/slot.1.record 2>/dev/null)
+check "leader of the orphan group is already gone"      "[ -n '$recO' ] && ! kill -0 $recO 2>/dev/null"
+check "child is alive in that process group"           "[ -n '$orph_child' ] && kill -0 $orph_child 2>/dev/null"
+check "gate reports the slot as state=orphan-live"      "grep -q 'action=keep-record .*state=orphan-live' $WORK/gate-orphan.log"
+write_cg "$WORK/cg-orphan" 900000 1000 880000
+printf '%s\n' 1000000 >"$WORK/cg-orphan/memory.max"
+PI_MEM_BRAKE_CG=$WORK/cg-orphan PI_MEM_BRAKE_PCT=85 PI_MEM_BRAKE_INTERVAL=1 \
+PI_MEM_BRAKE_HOLD_SECS=1 PI_MEM_BRAKE_COOLDOWN=1 PI_MEM_BRAKE_TERM_GRACE=2 \
+PI_BUILD_SLOT_DIR=$ORPH PI_MEM_BRAKE_LOG=$WORK/brake-orphan.log \
+timeout 10 "$BRAKE" >/dev/null 2>&1
+check "brake kills a group whose leader is dead"        "! kill -0 $orph_child 2>/dev/null"
+kill -KILL "$leader_wrapper" 2>/dev/null
+wait "$leader_wrapper" 2>/dev/null || true
+kill -KILL "-$orph_child" 2>/dev/null
+rm -f "$CHILD_PIDFILE"
+
+# ── 6. MINOR-4: a recycled pid must never be killed ───────────────────────
+# Two shapes: (a) the pid is not a group leader any more (a plain background
+# child of this shell has pgid != pid), (b) the pid is a group leader but its
+# starttime is not the one in the record.
+REUSED=$WORK/slots-reused
+mkdir -p "$REUSED"
+write_cg "$WORK/cg-reused" 900000 1000 880000
+printf '%s\n' 1000000 >"$WORK/cg-reused/memory.max"
+
+sleep 30 & unrelated=$!
+printf 'pid=%s\nstarttime=1\ncmd=npm\nsince=2020-01-01T00:00:00Z\n' "$unrelated" >"$REUSED/slot.1.record"
+PI_MEM_BRAKE_CG=$WORK/cg-reused PI_MEM_BRAKE_PCT=85 PI_MEM_BRAKE_INTERVAL=1 \
+PI_MEM_BRAKE_HOLD_SECS=1 PI_MEM_BRAKE_COOLDOWN=1 PI_MEM_BRAKE_TERM_GRACE=1 \
+PI_BUILD_SLOT_DIR=$REUSED PI_MEM_BRAKE_LOG=$WORK/brake-reused.log \
+timeout 8 "$BRAKE" >/dev/null 2>&1
+check "brake refuses a pid that is not a group leader"  "grep -q 'action=skip-reused-pid' $WORK/brake-reused.log && kill -0 $unrelated 2>/dev/null"
+kill -KILL "$unrelated" 2>/dev/null
+wait "$unrelated" 2>/dev/null || true
+
+# (b) group leader, wrong starttime: the record names a process that started at
+# a different time, i.e. a recycled pid wearing our old number.
+setsid sleep 30 & recycled=$!
+sleep 0.3
+recycled_st=$(( $(starttime_of "$recycled") + 1000 ))
+printf 'pid=%s\nstarttime=%s\ncmd=npm\nsince=2020-01-01T00:00:00Z\n' "$recycled" "$recycled_st" >"$REUSED/slot.1.record"
+: >"$WORK/brake-reused.log"
+PI_MEM_BRAKE_CG=$WORK/cg-reused PI_MEM_BRAKE_PCT=85 PI_MEM_BRAKE_INTERVAL=1 \
+PI_MEM_BRAKE_HOLD_SECS=1 PI_MEM_BRAKE_COOLDOWN=1 PI_MEM_BRAKE_TERM_GRACE=1 \
+PI_BUILD_SLOT_DIR=$REUSED PI_MEM_BRAKE_LOG=$WORK/brake-reused.log \
+timeout 8 "$BRAKE" >/dev/null 2>&1
+check "brake refuses a reused pid with a mismatched starttime" \
+      "grep -q 'action=skip-reused-pid' $WORK/brake-reused.log && kill -0 $recycled 2>/dev/null"
+
+# …and the gate must not treat a recycled record as an occupied slot. Still the
+# same live leader, still the wrong starttime: the record is stale, not a build.
+: >"$WORK/gate-reused.log"
+PATH=$GATEBIN:$REALBIN:/usr/bin:/bin PI_BUILD_SLOTS=1 PI_BUILD_SLOT_DIR="$REUSED" \
+  PI_BUILD_GATE_LOG=$WORK/gate-reused.log HEAVY_SLEEP=0 HEAVY_TRACE=/dev/null \
+  PI_BUILD_WAIT_TIMEOUT=3 heavytool
+check "gate reclaims a slot whose record is a recycled pid" \
+      "[ $? -eq 0 ] && grep -q 'action=reclaim slot=1 state=recycled' $WORK/gate-reused.log"
+kill -KILL "$recycled" 2>/dev/null
+wait "$recycled" 2>/dev/null || true
+rm -f "$REUSED"/slot.1.record
+
+# ── 7. MAJOR-2: brake fires on working set, not on reclaimable page cache ──
 FAKECG=$WORK/cg
 mkdir -p "$FAKECG" "$WORK/slots3"
-printf '%s\n' 1000000      >"$FAKECG/memory.max"      # 1 MB "limit"
-printf '%s\n' 900000       >"$FAKECG/memory.current"  # 90% -> above 85%
-setsid sleep 60 &                                   # stand-in for a heavy build
-BUILD_PID=$!
-printf '%s\n' "$BUILD_PID" >"$WORK/slots3/slot.1.pid"
-setsid sleep 60 &                                   # stand-in for an agent session
-AGENT_PID=$!
+printf '%s\n' 1000000 >"$FAKECG/memory.max"          # 1 MB "limit"
 
+# (a) cache-heavy, anon-tiny: memory.current is 90% of the limit but 88% of it
+# is reclaimable page cache, so the working set is 2%. A build must survive —
+# this is the pod state QA measured (current 40%, anon 3%) pushed to 90%.
+write_cg "$FAKECG" 900000 880000 20000
+setsid sleep 60 & BUILD_PID=$!
+printf 'pid=%s\nstarttime=%s\ncmd=npm\nsince=now\n' "$BUILD_PID" "$(starttime_of "$BUILD_PID")" >"$WORK/slots3/slot.1.record"
+setsid sleep 60 & AGENT_PID=$!
+: >"$WORK/brake.log"
 PI_MEM_BRAKE_CG=$FAKECG PI_MEM_BRAKE_PCT=85 PI_MEM_BRAKE_INTERVAL=1 \
 PI_MEM_BRAKE_HOLD_SECS=2 PI_MEM_BRAKE_COOLDOWN=1 PI_MEM_BRAKE_TERM_GRACE=2 \
 PI_BUILD_SLOT_DIR=$WORK/slots3 PI_MEM_BRAKE_LOG=$WORK/brake.log \
-timeout 12 "$BRAKE" >/dev/null 2>&1
-brake_rc=$?
-
-check "brake fired and logged a kill"                  "grep -q 'action=kill .*victims=1' $WORK/brake.log"
-check "brake killed the build process group"           "! kill -0 $BUILD_PID 2>/dev/null"
-check "brake left the non-build process group alive"   "kill -0 $AGENT_PID 2>/dev/null"
-kill -KILL $AGENT_PID 2>/dev/null
-
-# stale pid file whose PID is not a group leader any more -> must not be killed
-printf '%s\n' 900000 >"$FAKECG/memory.current"
-: >"$WORK/brake.log"
-sleep 30 & unrelated=$!
-# a plain background child inherits the shell's pgid, so pgid != pid: exactly
-# the stale-pid-file case where killing -PID would hit someone else
-echo "$unrelated" >"$WORK/slots3/slot.1.pid"
-PI_MEM_BRAKE_CG=$FAKECG PI_MEM_BRAKE_PCT=85 PI_MEM_BRAKE_INTERVAL=1 \
-PI_MEM_BRAKE_HOLD_SECS=2 PI_MEM_BRAKE_COOLDOWN=1 PI_MEM_BRAKE_TERM_GRACE=1 \
-PI_BUILD_SLOT_DIR=$WORK/slots3 PI_MEM_BRAKE_LOG=$WORK/brake.log \
 timeout 8 "$BRAKE" >/dev/null 2>&1
-check "brake refuses a pid that is not a group leader (PID-reuse guard)" \
-      "grep -q 'action=skip-reused-pid' $WORK/brake.log && kill -0 $unrelated 2>/dev/null"
-kill -KILL $unrelated 2>/dev/null
+check "cache-heavy cgroup (working set 2%) does NOT kill the build"  "! grep -q 'action=kill' $WORK/brake.log && kill -0 $BUILD_PID 2>/dev/null"
+check "…and the agent session is untouched"                          "kill -0 $AGENT_PID 2>/dev/null"
+
+# (b) same memory.current, anon high: nothing reclaimable, so it must kill.
+write_cg "$FAKECG" 900000 20000 880000
+: >"$WORK/brake.log"
+PI_MEM_BRAKE_CG=$FAKECG PI_MEM_BRAKE_PCT=85 PI_MEM_BRAKE_INTERVAL=1 \
+PI_MEM_BRAKE_HOLD_SECS=2 PI_MEM_BRAKE_COOLDOWN=1 PI_MEM_BRAKE_TERM_GRACE=2 \
+PI_BUILD_SLOT_DIR=$WORK/slots3 PI_MEM_BRAKE_LOG=$WORK/brake.log \
+timeout 10 "$BRAKE" >/dev/null 2>&1
+check "anon-heavy cgroup (working set 88%) DOES kill the build"      "grep -q 'action=kill .*victims=1' $WORK/brake.log"
+check "…and that kill hit the build group, not the agent"            "! kill -0 $BUILD_PID 2>/dev/null && kill -0 $AGENT_PID 2>/dev/null"
+check "brake log names the metric and both memory readings" \
+      "grep -q 'metric=working_set' $WORK/brake.log && grep -q 'current=900000' $WORK/brake.log && grep -q 'inactive_file=20000' $WORK/brake.log && grep -q 'working_set=880000' $WORK/brake.log && grep -q 'pct=88' $WORK/brake.log"
+kill -KILL "$AGENT_PID" 2>/dev/null
+wait "$AGENT_PID" 2>/dev/null || true
+
+# (c) PI_MEM_BRAKE_METRIC=anon opts into anonymous memory as the metric
+write_cg "$FAKECG" 900000 880000 20000
+setsid sleep 60 & BUILD_PID=$!
+printf 'pid=%s\nstarttime=%s\ncmd=npm\nsince=now\n' "$BUILD_PID" "$(starttime_of "$BUILD_PID")" >"$WORK/slots3/slot.1.record"
+: >"$WORK/brake.log"
+PI_MEM_BRAKE_CG=$FAKECG PI_MEM_BRAKE_PCT=85 PI_MEM_BRAKE_METRIC=anon \
+PI_MEM_BRAKE_INTERVAL=1 PI_MEM_BRAKE_HOLD_SECS=2 PI_MEM_BRAKE_COOLDOWN=1 \
+PI_MEM_BRAKE_TERM_GRACE=2 PI_BUILD_SLOT_DIR=$WORK/slots3 PI_MEM_BRAKE_LOG=$WORK/brake.log \
+timeout 8 "$BRAKE" >/dev/null 2>&1
+check "metric=anon stays quiet when anon is small"                   "! grep -q 'action=kill' $WORK/brake.log && kill -0 $BUILD_PID 2>/dev/null"
+check "metric=anon is logged as the active metric"                   "grep -q 'metric=anon' $WORK/brake.log"
+kill -KILL "$BUILD_PID" 2>/dev/null
+wait "$BUILD_PID" 2>/dev/null || true
+rm -f "$WORK/slots3"/slot.1.record
 
 # below threshold -> no kill
-printf '%s\n' 500000 >"$FAKECG/memory.current"
+write_cg "$FAKECG" 500000 10000 480000
 setsid sleep 30 & BUILD_PID=$!
-printf '%s\n' "$BUILD_PID" >"$WORK/slots3/slot.1.pid"
+printf 'pid=%s\nstarttime=%s\ncmd=npm\nsince=now\n' "$BUILD_PID" "$(starttime_of "$BUILD_PID")" >"$WORK/slots3/slot.1.record"
 : >"$WORK/brake.log"
 PI_MEM_BRAKE_CG=$FAKECG PI_MEM_BRAKE_PCT=85 PI_MEM_BRAKE_INTERVAL=1 \
 PI_MEM_BRAKE_HOLD_SECS=2 PI_BUILD_SLOT_DIR=$WORK/slots3 PI_MEM_BRAKE_LOG=$WORK/brake.log \
 timeout 6 "$BRAKE" >/dev/null 2>&1
 check "brake stays quiet below the threshold"          "! grep -q 'action=kill' $WORK/brake.log"
 check "low-pressure build survives"                    "kill -0 $BUILD_PID 2>/dev/null"
-kill -KILL $BUILD_PID 2>/dev/null
+kill -KILL "$BUILD_PID" 2>/dev/null
+wait "$BUILD_PID" 2>/dev/null || true
 
 # cgroup without a numeric memory.max (e.g. host cgroup v1) -> disabled, no crash
 EMPTYCG=$WORK/cg-empty; mkdir -p "$EMPTYCG"; printf 'max\n' >"$EMPTYCG/memory.max"
 PI_MEM_BRAKE_CG=$EMPTYCG PI_MEM_BRAKE_LOG=$WORK/brake2.log timeout 5 "$BRAKE" >/dev/null 2>&1
 check "brake disables itself when memory.max is 'max'" "[ $? -eq 0 ] && grep -q 'action=disabled' $WORK/brake2.log"
+# a cgroup with no memory.stat (old metric only) -> current is used as a last
+# resort, but that is logged so nobody mistakes it for the working set
+write_cg "$WORK/cg-nostat" 900000 0 880000
+rm -f "$WORK/cg-nostat/memory.stat"
+printf '%s\n' 1000000 >"$WORK/cg-nostat/memory.max"
+: >"$WORK/brake-nostat.log"
+PI_MEM_BRAKE_CG=$WORK/cg-nostat PI_MEM_BRAKE_PCT=85 PI_MEM_BRAKE_INTERVAL=1 \
+PI_MEM_BRAKE_HOLD_SECS=1 PI_MEM_BRAKE_COOLDOWN=1 PI_BUILD_SLOT_DIR=$WORK/slots3 \
+PI_MEM_BRAKE_LOG=$WORK/brake-nostat.log timeout 4 "$BRAKE" >/dev/null 2>&1
+check "brake warns when memory.stat is unreadable"     "grep -q 'action=degraded reason=no-memory-stat' $WORK/brake-nostat.log && grep -q 'using=current' $WORK/brake-nostat.log"
+check "degraded metric still reports the raw reading"  "grep -q 'action=pressure-no-build metric=current' $WORK/brake-nostat.log && grep -q 'inactive_file=0' $WORK/brake-nostat.log"
+
+# ── 8. verify-runner output must be clean numbers (MINOR-2) ────────────────
+# Empty logs are the case that produced "0\n0": grep -c prints 0 and exits 1.
+mkdir -p "$WORK/vr/slots" "$WORK/vr/cg"
+: >"$WORK/vr/gate.log"
+write_cg "$WORK/vr/cg" 400000 300000 100000
+printf '%s\n' 1000000 >"$WORK/vr/cg/memory.max"
+printf 'oom_kill 0\noom_group_kill 0\n' >"$WORK/vr/cg/memory.events"
+printf 'usage_usec 1000\nthrottled_usec 10\n' >"$WORK/vr/cg/cpu.stat"
+: >"$WORK/vr/brake.log"
+: >"$WORK/vr/daemon.log"
+vr_out=$(CG=$WORK/vr/cg PI_BUILD_SLOT_DIR=$WORK/vr/slots PI_BUILD_GATE_LOG=$WORK/vr/gate.log \
+         PI_MEM_BRAKE_LOG=$WORK/vr/brake.log DAEMON_LOG=$WORK/vr/daemon.log \
+         VERIFY_SAMPLES=1 sh "$HERE/verify-runner.sh" 2>&1)
+check "verify-runner output has no shell errors"       "! printf '%s' \"\$vr_out\" | grep -qi 'illegal number'"
+check "verify-runner prints gate counters as single tokens" "printf '%s' \"\$vr_out\" | grep -q 'acquires=0 timeouts=0 slot_held=0'"
+check "verify-runner prints the working-set metric"     "printf '%s' \"\$vr_out\" | grep -q 'working_set:'"
+check "verify-runner no longer fails on memory.peak"    "! printf '%s' \"\$vr_out\" | grep -q 'FAIL  peak-memory'"
+check "verify-runner reports the legacy pidfile count as 0" "printf '%s' \"\$vr_out\" | grep -q 'legacy_pidfiles=0'"
 
 printf '\n%s passed, %s failed\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]

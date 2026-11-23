@@ -16,9 +16,22 @@
 # entrypoint.sh. Calling `npm` therefore runs `build-gate npm ...`, which:
 #   1. resolves the real binary by scanning PATH and skipping this script,
 #   2. takes one of PI_BUILD_SLOTS flock semaphore slots,
-#   3. runs the real command in its own process group (so memory-brake can kill
-#      the whole build, and only the build),
-#   4. releases the slot when the build exits.
+#   3. runs the real command in its own session/process group (so memory-brake
+#      can kill the whole build, and only the build),
+#   4. releases the slot when the whole process group is gone.
+#
+# The slot record is a durable pointer, not marking rubbish (HYP-49 MAJOR-1):
+#   * the build writes slot.N.record (pid + /proc starttime + cmd + since)
+#     from inside its own process, before exec'ing the real tool, so the record
+#     survives a SIGKILL of this wrapper — `trap cleanup EXIT` cannot run on
+#     SIGKILL, and the kernel releases the flock by itself;
+#   * a flock only proves no *wrapper* holds the slot. A slot is granted only
+#     when its record's process group is gone (or the pid was recycled), so a
+#     build orphaned by a killed wrapper keeps its slot closed;
+#   * memory-brake kills the recorded process group (pgid), not the recorded
+#     pid, so a build whose leader died but whose children live is still
+#     killable, and it verifies starttime first so it never kills a recycled
+#     pid.
 #
 # Honest limits (documented in deploy/k8s/README.md, not hidden here):
 #   * it only sees commands resolved through PATH. A task that calls
@@ -26,7 +39,10 @@
 #     not gated;
 #   * it bounds concurrency, not memory: it cannot stop one single build from
 #     being huge (memory-brake covers that failure mode);
-#   * PI_BUILD_SLOTS=0 disables it without rebuilding the image.
+#   * PI_BUILD_SLOTS=0 disables it without rebuilding the image;
+#   * a build that leaves a child in its own process group keeps its slot until
+#     those children exit (that is the point — they still hold memory); the
+#     brake is what ends them under pressure.
 #
 # Exit codes: 127 tool not found, 75 waited PI_BUILD_WAIT_TIMEOUT for a slot.
 set -uo pipefail
@@ -75,7 +91,51 @@ resolve_real() {
   return 1
 }
 
+# ── slot records ────────────────────────────────────────────────────────────
+# Sourced from the same directory as the resolved script (gate-bin symlinks all
+# point at this file, so dirname $SELF_PATH is the install dir). A missing helper
+# must never be able to stop a build: that is the one direction this script must
+# not fail in.
+LIB=$(dirname "$SELF_PATH")/slot-record.sh
+have_lib=0
+slot_file_state() { printf 'absent\n'; }
+if [ -r "$LIB" ]; then
+  # shellcheck source=slot-record.sh
+  if . "$LIB" 2>/dev/null; then
+    have_lib=1
+  fi
+fi
+
+# The build side: this process *is* the setsid'd build (started by the wrapper
+# below). It writes its durable record *before* exec'ing the real tool, which is
+# the whole point: there is no instant where the build runs without a pointer to
+# it. The wrapper writes nothing on this path, so a SIGKILL of the wrapper cannot
+# leave an unrecorded build.
+run_recorded_exec() { # slot name real [args...]
+  local slot=$1 name=$2 real=$3
+  shift 3
+  if slot_record_write "$STATE_DIR" "$slot" "$$" "$name"; then
+    log "action=exec slot=$slot pid=$$ pgid=$$ cmd=$name"
+  else
+    # A build without a record can still run: it is capped by the flock, it is
+    # just not killable by memory-brake. Say so loudly, never fail the build.
+    log "action=record-failed slot=$slot pid=$$ cmd=$name (memory-brake cannot see this build)"
+  fi
+  # The slot fd was closed at spawn time (9>&-) and never reached this process
+  # tree, so a daemonised grandchild cannot outlive the wrapper while holding a
+  # slot.
+  exec "$real" "$@"
+}
+
 main() {
+  # Internal mode, used by the wrapper below. Must be handled before tool-name
+  # resolution: this process is already inside a granted slot.
+  if [ "${1:-}" = "--gate-exec" ]; then
+    shift
+    [ $# -ge 3 ] || { echo "build-gate: --gate-exec needs slot, name, real" >&2; exit 2; }
+    run_recorded_exec "$@"
+  fi
+
   local name=$SELF_NAME
   if [ "$name" = "build-gate" ]; then
     case "${1:-}" in
@@ -99,9 +159,9 @@ main() {
     exec "$real" "$@"
   fi
 
-  if ! command -v flock >/dev/null 2>&1; then
+  if ! command -v flock >/dev/null 2>&1 || [ "$have_lib" != 1 ]; then
     # Fail open, loudly: never make builds impossible because a tool is missing.
-    log "action=degraded reason=no-flock cmd=$name"
+    log "action=degraded reason=no-flock-or-no-slot-lib flock=$(command -v flock >/dev/null 2>&1 && echo yes || echo no) lib=$LIB cmd=$name"
     exec "$real" "$@"
   fi
 
@@ -110,47 +170,106 @@ main() {
     exec "$real" "$@"
   }
 
-  local started=$SECONDS slot="" i
+  local started=$SECONDS slot="" i state busy_logged=" " rec child
   while :; do
+    slot=""
     for ((i = 1; i <= SLOTS; i++)); do
       exec 9>>"$STATE_DIR/slot.$i.lock" || continue
-      if flock -n 9; then
-        slot=$i
-        break
+      if ! flock -n 9; then
+        exec 9>&-
+        continue
       fi
-      exec 9>&-
+      # We hold the flock, but the flock only proves no *live wrapper* owns this
+      # slot. A SIGKILLed wrapper hands its lock back to the kernel while the
+      # build it started keeps running, so the record decides.
+      state=$(slot_file_state "$STATE_DIR" "$i")
+      case "$state" in
+        live|orphan-live|legacy-live)
+          case "$busy_logged" in
+            *" $i "*) ;;
+            *)
+              busy_logged="$busy_logged$i "
+              slot_record_load "$(slot_record_file "$STATE_DIR" "$i")" 2>/dev/null || true
+              local held_pid=${REC_PID:-?} held_cmd=${REC_CMD:-?} held_since=${REC_SINCE:-?}
+              log "action=slot-held slot=$i state=$state pid=$held_pid cmd=$held_cmd since=$held_since (slot not granted: its process group is still alive)"
+              ;;
+          esac
+          exec 9>&-
+          continue
+          ;;
+        *)
+          [ "$state" = "absent" ] || log "action=reclaim slot=$i state=$state cmd=$name"
+          rm -f "$(slot_record_file "$STATE_DIR" "$i")" "$STATE_DIR/slot.$i.pid" "$STATE_DIR/slot.$i.owner" 2>/dev/null || true
+          slot=$i
+          break
+          ;;
+      esac
     done
     [ -n "$slot" ] && break
+
     if ((SECONDS - started >= WAIT_TIMEOUT)); then
       echo "build-gate: '$name' waited ${WAIT_TIMEOUT}s for one of ${SLOTS} heavy-work slots and gave up." >&2
       echo "build-gate: another build/install is still running on this runner. Retry later or ask the operator to raise PI_BUILD_SLOTS." >&2
-      log "action=timeout cmd=$name waited=$((SECONDS - started))s slots=$SLOTS"
+      log "action=timeout cmd=$name waited=$((SECONDS - started))s slots=$SLOTS busy=${busy_logged# }"
       exit 75
     fi
     sleep 0.5
   done
 
   local waited=$((SECONDS - started))
+  rec=$(slot_record_file "$STATE_DIR" "$slot")
   log "action=acquire slot=$slot slots=$SLOTS cmd=$name pid=$$ waited=${waited}s"
-
-  printf 'pid=%s cmd=%s since=%s\n' "$$" "$name" "$(date -u +%FT%TZ)" >"$STATE_DIR/slot.$slot.owner" 2>/dev/null || true
 
   # Own session/process group: memory-brake kills -PGID, i.e. this build tree
   # only, never the daemon or an agent session.
   # `9>&-` keeps the slot fd out of the build tree: a daemonised grandchild
   # must not be able to inherit (and outlive) the slot lock after this script
   # exits, which would leak a slot and block every later build.
-  PI_BUILD_GATE_HELD=1 setsid "$real" "$@" 9>&- &
-  local child=$!
-  printf '%s\n' "$child" >"$STATE_DIR/slot.$slot.pid" 2>/dev/null || true
+  # The child writes the durable record itself (--gate-exec), *before* exec'ing
+  # the real tool, so a SIGKILL of this wrapper cannot leave an unrecorded build
+  # behind: killing the wrapper before the child's write just means the child is
+  # about to write it, and killing the child before the write means the real tool
+  # never ran.
+  PI_BUILD_GATE_HELD=1 PI_BUILD_GATE_SLOT="$slot" \
+    setsid -w "$SELF_PATH" --gate-exec "$slot" "$name" "$real" "$@" 9>&- &
+  child=$!
 
-  # Clean up on every exit path (signal, error, normal) so a stale pid file can
-  # never point memory-brake at a recycled PID.
+  # Load the record the build just wrote. Waiting for it (instead of assuming a
+  # pid) keeps the cleanup and the TERM handler aimed at the process group that
+  # actually recorded itself. If it never appears, record this wrapper's view so
+  # the slot is at least recoverable, and keep going: a build that runs
+  # unrecorded is capped, just not brake-killable.
+  REC_PID=""
+  REC_STARTTIME=""
+  local tries=0
+  while [ ! -s "$rec" ] && [ "$tries" -lt 40 ]; do
+    sleep 0.05
+    tries=$((tries + 1))
+  done
+  if ! slot_record_load "$rec"; then
+    log "action=record-fallback slot=$slot child=$child cmd=$name"
+    slot_record_write "$STATE_DIR" "$slot" "$child" "$name" || true
+    slot_record_load "$rec" || REC_PID=$child
+  fi
+
+  # Clean up on every exit path that a trap can see. It must *not* delete a
+  # record whose process group is still alive: those processes still hold the
+  # memory the slot exists to bound, and they are exactly what memory-brake
+  # needs the record to find.
   cleanup() {
-    rm -f "$STATE_DIR/slot.$slot.pid" "$STATE_DIR/slot.$slot.owner" 2>/dev/null || true
+    local st
+    st=$(slot_file_state "$STATE_DIR" "$slot")
+    case "$st" in
+      live|orphan-live|legacy-live)
+        log "action=keep-record slot=$slot pid=${REC_PID:-$child} state=$st cmd=$name (process group still alive)"
+        ;;
+      *)
+        rm -f "$rec" "$STATE_DIR/slot.$slot.pid" "$STATE_DIR/slot.$slot.owner" 2>/dev/null || true
+        ;;
+    esac
   }
   trap cleanup EXIT
-  trap 'kill -TERM -"$child" 2>/dev/null' TERM INT HUP
+  trap 'kill -TERM -"${REC_PID:-$child}" 2>/dev/null || kill -TERM "${REC_PID:-$child}" 2>/dev/null' TERM INT HUP
   wait "$child"
   local rc=$?
   trap - TERM INT HUP
