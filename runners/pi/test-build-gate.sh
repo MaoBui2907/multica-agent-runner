@@ -187,68 +187,125 @@ check "waiting past PI_BUILD_WAIT_TIMEOUT exits 75"    "[ $rc -eq 75 ]"
 check "timeout message names the slots and the remedy" "printf '%s' \"\$out\" | grep -q 'heavy-work slots' && printf '%s' \"\$out\" | grep -q 'PI_BUILD_SLOTS'"
 check "timeout is logged"                              "grep -q 'action=timeout' $WORK/gate.log"
 
-# ── 5. MAJOR-1: SIGKILL of the wrapper must not open the cap ───────────────
-# Reproduces the HYP-49 repro exactly: SLOTS=1, build A orphaned by a SIGKILLed
-# wrapper (the tool-watchdog path), then build B asks for the slot. Before the
-# fix: flock is released by the kernel, B is granted the slot, and peak
-# concurrency becomes 2. After: the durable record keeps the slot closed and B
-# times out; the brake can still find and kill the orphan A.
+# ── 5. MAJOR-1 + reaping: a SIGKILLed wrapper must not open the cap NOR
+#       deadlock it forever ────────────────────────────────────────────────
+# Reproduces the HYP-49 repro (SLOTS=1, wrapper killed by the tool watchdog,
+# build still running in its own session) and the HYP-52 AC on top of it: the
+# orphan must be reaped so the slot comes back — but only after its process
+# group is really gone, never in parallel with B.
 SL=$WORK/slots-sigkill
+REAP_GRACE=2
 export PATH=$GATEBIN:$REALBIN:/usr/bin:/bin PI_BUILD_SLOTS=1 \
        PI_BUILD_SLOT_DIR=$SL PI_BUILD_GATE_LOG=$WORK/gate-sigkill.log \
+       PI_BUILD_GATE_REAP_GRACE=$REAP_GRACE \
        HEAVY_TRACE=$WORK/trace.sigkill HEAVY_SLEEP=25
-: >"$HEAVY_TRACE"
-: >"$WORK/gate-sigkill.log"
-# build A runs in its own session, exactly like an agent session under the gate
-setsid env PATH="$PATH" PI_BUILD_SLOTS=1 PI_BUILD_SLOT_DIR="$SL" \
-  PI_BUILD_GATE_LOG="$WORK/gate-sigkill.log" HEAVY_TRACE="$HEAVY_TRACE" \
-  HEAVY_SLEEP=25 heavytool &
-wrapper=$!
-sleep 1.2
-recA=$(sed -n 's/^pid=//p' "$SL/slot.1.record" 2>/dev/null)
-stA=$(sed -n 's/^starttime=//p' "$SL/slot.1.record" 2>/dev/null)
-kill -9 -"$wrapper" 2>/dev/null      # SIGKILL the wrapper's whole process group
-wait "$wrapper" 2>/dev/null || true
-sleep 0.7
+
+# A tool that ignores TERM: the "stubborn orphan" the AC requires the gate to
+# escalate to SIGKILL for. `trap '' TERM` is inherited by its children, so a
+# plain `kill -TERM` on the group leaves the whole tree running.
+cat >"$REALBIN/stubborn" <<'EOF'
+#!/usr/bin/env bash
+trap '' TERM
+printf '%s enter %s\n' "$(date +%s.%N)" "$$" >> "$HEAVY_TRACE"
+sleep "${HEAVY_SLEEP:-30}"
+printf '%s exit %s\n' "$(date +%s.%N)" "$$" >> "$HEAVY_TRACE"
+EOF
+chmod +x "$REALBIN/stubborn"
+ln -sfn "$GATE" "$GATEBIN/stubborn"
+
+# start_orphan TOOL SLOT_DIR LOG — leaves an orphan behind a SIGKILLed wrapper.
+# Sets ORPHAN_WRAPPER / ORPHAN_PID instead of echoing them: a command
+# substitution would wait for its pipe to close, and the background build
+# inherits that pipe (the test would block until the build finished).
+ORPHAN_WRAPPER=""
+ORPHAN_PID=""
+start_orphan() {
+  local tool=$1 dir=$2 glog=$3 i
+  rm -f "$dir/slot.1.record"
+  setsid env PATH="$PATH" PI_BUILD_SLOTS=1 PI_BUILD_SLOT_DIR="$dir" \
+    PI_BUILD_GATE_LOG="$glog" PI_BUILD_GATE_REAP_GRACE=$REAP_GRACE \
+    HEAVY_TRACE="$HEAVY_TRACE" HEAVY_SLEEP=25 "$tool" >/dev/null 2>&1 &
+  ORPHAN_WRAPPER=$!
+  ORPHAN_PID=""
+  for ((i = 0; i < 60; i++)); do
+    ORPHAN_PID=$(sed -n 's/^pid=//p' "$dir/slot.1.record" 2>/dev/null)
+    [ -n "$ORPHAN_PID" ] && break
+    sleep 0.05
+  done
+  sleep 1.0
+  kill -9 -"$ORPHAN_WRAPPER" 2>/dev/null   # SIGKILL the wrapper's whole process group
+  wait "$ORPHAN_WRAPPER" 2>/dev/null || true
+  sleep 0.3
+}
+
+# ── 5a. orphan dies on TERM: gate reaps, B gets the slot, never side by side ─
+: >"$HEAVY_TRACE"; : >"$WORK/gate-sigkill.log"
+start_orphan heavytool "$SL" "$WORK/gate-sigkill.log"
+recA=$ORPHAN_PID
 check "SIGKILL leaves the build alive (setsid survives the group kill)" "kill -0 $recA 2>/dev/null"
 check "kernel released the flock after SIGKILL"                        "flock -n '$SL/slot.1.lock' true"
 check "record survived the SIGKILL (durable pointer)"                  "[ -s '$SL/slot.1.record' ] && [ '$(sed -n 's/^pid=//p' "$SL/slot.1.record")' = '$recA' ]"
+check "record of an abnormal exit is NOT marked detached"              "grep -qx 'detached=0' '$SL/slot.1.record'"
 
-# build B asks for the only slot. It must NOT run beside A: either it waits and
-# exits 75, or it waits until A is gone. What it must never do is enter while A
-# is inside.
 B_start=$SECONDS
-PI_BUILD_WAIT_TIMEOUT=3 heavytool 2>/dev/null
+HEAVY_SLEEP=1 PI_BUILD_WAIT_TIMEOUT=15 heavytool 2>/dev/null
 B_rc=$?
 B_elapsed=$((SECONDS - B_start))
-check "after SIGKILL, B is refused the slot (exit 75)"  "[ $B_rc -eq 75 ]"
-check "…and it waited for the timeout, not failed instantly" "[ $B_elapsed -ge 3 ]"
+check "B gets the slot after the orphan is reaped (rc=0)"  "[ $B_rc -eq 0 ]"
+check "…and the wait is bounded by REAP_GRACE, not by WAIT_TIMEOUT" "[ $B_elapsed -lt 10 ]"
+check "gate logged the TERM reap and its completion"        "grep -q 'action=reap-orphan .*signal=TERM' $WORK/gate-sigkill.log && grep -q 'action=reap-done .*signal=TERM' $WORK/gate-sigkill.log"
+check "the slot was reclaimed only after the reap"          "grep -q 'action=reclaim slot=1 state=reaped' $WORK/gate-sigkill.log"
+check "orphan A is dead after the reap"                     "! kill -0 $recA 2>/dev/null"
 check "peak concurrency after SIGKILL stays <= PI_BUILD_SLOTS (1)" \
       "[ $(peak_concurrency $WORK/trace.sigkill) -eq 1 ]"
-check "B never entered the critical section"            "[ $(grep -c enter $WORK/trace.sigkill) -eq 1 ]"
-check "gate logged action=slot-held, not a silent grant" "grep -q 'action=slot-held' $WORK/gate-sigkill.log"
-check "the orphan's pid was not overwritten by B"       "[ '$(sed -n 's/^pid=//p' "$SL/slot.1.record")' = '$recA' ]"
+# the gate recorded a second, different build group after the reap
+check "a new build group was recorded after the reap (not the orphan)" \
+      "[ $(grep -c 'action=exec' $WORK/gate-sigkill.log) -eq 2 ] && [ $(grep 'action=exec' $WORK/gate-sigkill.log | tail -1 | sed -n 's/.*pid=\([0-9]*\).*/\1/p') != '$recA' ]"
+# ordering proof: the gate may grant only after reap-done
+reap_line=$(grep -n 'action=reap-done' "$WORK/gate-sigkill.log" | head -1 | cut -d: -f1)
+acq_line=$(grep -n 'action=acquire' "$WORK/gate-sigkill.log" | tail -1 | cut -d: -f1)
+check "reap-done precedes B's acquire in the log"           "[ -n '$reap_line' ] && [ -n '$acq_line' ] && [ $reap_line -lt $acq_line ]"
 
-# the brake must reach an orphan whose wrapper no longer exists
+# ── 5b. orphan that ignores TERM: gate must escalate to KILL ────────────────
+SL2=$WORK/slots-sigkill-stubborn
+: >"$HEAVY_TRACE"; : >"$WORK/gate-stubborn.log"
+start_orphan stubborn "$SL2" "$WORK/gate-stubborn.log"
+recS=$ORPHAN_PID
+# B must contend for THIS slot directory, not the previous test's:
+export PI_BUILD_SLOT_DIR=$SL2 PI_BUILD_GATE_LOG=$WORK/gate-stubborn.log
+check "stubborn orphan is alive after SIGKILL"              "kill -0 $recS 2>/dev/null"
+B_start=$SECONDS
+HEAVY_SLEEP=1 PI_BUILD_WAIT_TIMEOUT=20 heavytool 2>/dev/null
+B_rc=$?
+B_elapsed=$((SECONDS - B_start))
+check "gate escalated to KILL when the orphan ignored TERM" "grep -q 'action=reap-orphan .*signal=KILL' $WORK/gate-stubborn.log"
+check "gate recorded that the KILL finished the group"      "grep -q 'action=reap-done .*signal=KILL' $WORK/gate-stubborn.log"
+check "stubborn orphan is dead after the KILL"              "! kill -0 $recS 2>/dev/null"
+check "B still gets the slot after the KILL (rc=0)"         "[ $B_rc -eq 0 ]"
+check "the whole escalation stays inside grace + margin"    "[ $B_elapsed -lt $((REAP_GRACE + 10)) ]"
+
+# ── 5c. the brake can still reach an orphan nobody reaped ──────────────────
+# (gate is not involved: proves the brake path on its own)
+SL3=$WORK/slots-brake-orphan
+: >"$HEAVY_TRACE"; : >"$WORK/gate-brake-orphan.log"
+start_orphan heavytool "$SL3" "$WORK/gate-brake-orphan.log"
+recB=$ORPHAN_PID
 write_cg "$WORK/cg-sigkill" 900000 1000 880000
 printf '%s\n' 1000000 >"$WORK/cg-sigkill/memory.max"
 PI_MEM_BRAKE_CG=$WORK/cg-sigkill PI_MEM_BRAKE_PCT=85 PI_MEM_BRAKE_INTERVAL=1 \
 PI_MEM_BRAKE_HOLD_SECS=1 PI_MEM_BRAKE_COOLDOWN=1 PI_MEM_BRAKE_TERM_GRACE=2 \
-PI_BUILD_SLOT_DIR=$SL PI_MEM_BRAKE_LOG=$WORK/brake-sigkill.log \
+PI_BUILD_SLOT_DIR=$SL3 PI_MEM_BRAKE_LOG=$WORK/brake-sigkill.log \
 timeout 10 "$BRAKE" >/dev/null 2>&1
-check "brake killed the orphaned build group"           "! kill -0 $recA 2>/dev/null"
-check "brake logged the kill with the group id"         "grep -q 'action=kill .*pgids=$recA' $WORK/brake-sigkill.log"
+check "brake killed the orphaned build group"           "! kill -0 $recB 2>/dev/null"
+check "brake logged the kill with the group id"         "grep -q 'action=kill .*pgids=$recB' $WORK/brake-sigkill.log"
+check "the brake reached an orphan whose wrapper died badly" "grep -qx 'detached=0' '$SL3/slot.1.record'"
 
-# with the group gone the next build gets the slot (record reclaimed, not leaked)
-: >"$HEAVY_TRACE"
-HEAVY_SLEEP=1 PI_BUILD_WAIT_TIMEOUT=5 heavytool
-check "slot is usable again once the orphan group is dead" "[ $? -eq 0 ] && grep -q 'action=reclaim slot=1 state=gone' $WORK/gate-sigkill.log"
-
-# ── 5b. leader dead, children alive: still killable by pgid ───────────────
-# A build that daemonises a child in its own process group, then exits with the
-# child still running. `kill -TERM -PID` must reach the child even though the
-# recorded leader is gone (HYP-49 MAJOR-1 point 2).
-ORPH=$WORK/slots-orphan-leader
+# ── 5d. a detached leftover (`npm run dev`) must NEVER be reaped ───────────
+# The wrapper exits on its normal path while children it started are still in
+# its process group. cleanup() stamps detached=1; a later gate must hold the
+# slot and leave those processes alone (killing them would break the task that
+# started them).
+ORPH=$WORK/slots-detached
 mkdir -p "$ORPH"
 cat >"$REALBIN/leaver" <<'EOF'
 #!/usr/bin/env bash
@@ -261,16 +318,29 @@ chmod +x "$REALBIN/leaver"
 ln -sfn "$GATE" "$GATEBIN/leaver"
 CHILD_PIDFILE=$WORK/orphan.child
 export CHILD_PIDFILE
-setsid env PATH="$PATH" PI_BUILD_SLOTS=1 PI_BUILD_SLOT_DIR="$ORPH" \
-  PI_BUILD_GATE_LOG=$WORK/gate-orphan.log HEAVY_SLEEP=30 \
-  leaver >/dev/null 2>&1 &
-leader_wrapper=$!
-sleep 1.2
-orph_child=$(cat "$CHILD_PIDFILE" 2>/dev/null)
+: >"$WORK/gate-orphan.log"; rm -f "$CHILD_PIDFILE"
+PATH=$GATEBIN:$REALBIN:/usr/bin:/bin PI_BUILD_SLOTS=1 PI_BUILD_SLOT_DIR="$ORPH" \
+  PI_BUILD_GATE_LOG=$WORK/gate-orphan.log HEAVY_SLEEP=30 leaver >/dev/null 2>&1
 recO=$(sed -n 's/^pid=//p' "$ORPH"/slot.1.record 2>/dev/null)
-check "leader of the orphan group is already gone"      "[ -n '$recO' ] && ! kill -0 $recO 2>/dev/null"
-check "child is alive in that process group"           "[ -n '$orph_child' ] && kill -0 $orph_child 2>/dev/null"
-check "gate reports the slot as state=orphan-live"      "grep -q 'action=keep-record .*state=orphan-live' $WORK/gate-orphan.log"
+orph_child=$(cat "$CHILD_PIDFILE" 2>/dev/null)
+check "wrapper exited normally: record kept, not deleted"  "[ -n '$recO' ] && [ -s '$ORPH/slot.1.record' ]"
+check "record of a normal exit is marked detached=1"       "grep -qx 'detached=1' '$ORPH/slot.1.record'"
+check "leader of that group is already gone"               "! kill -0 $recO 2>/dev/null"
+check "the leftover child is alive in that process group"  "[ -n '$orph_child' ] && kill -0 $orph_child 2>/dev/null"
+check "gate reports the slot as detached, not reaped"      "grep -q 'action=keep-record .*detached=1' $WORK/gate-orphan.log"
+: >"$WORK/gate-detached-hold.log"
+PATH=$GATEBIN:$REALBIN:/usr/bin:/bin PI_BUILD_SLOTS=1 PI_BUILD_SLOT_DIR="$ORPH" \
+  PI_BUILD_GATE_LOG=$WORK/gate-detached-hold.log PI_BUILD_GATE_REAP_GRACE=$REAP_GRACE \
+  PI_BUILD_WAIT_TIMEOUT=3 HEAVY_SLEEP=0 HEAVY_TRACE=/dev/null heavytool 2>/dev/null
+hold_rc=$?
+check "a later build waits instead of reaping a detached leftover (rc=75)" "[ $hold_rc -eq 75 ]"
+check "…and the gate says why (reason=detached)"           "grep -q 'action=slot-held .*reason=detached' $WORK/gate-detached-hold.log"
+check "no reap was attempted for the detached record"      "! grep -q 'action=reap-' $WORK/gate-detached-hold.log"
+check "the detached child survived the attempt"            "kill -0 $orph_child 2>/dev/null"
+
+# ── 5e. brake still kills a group whose leader died ────────────────────────
+# `kill -TERM -PGID` must reach the children even though the recorded leader is
+# gone (HYP-49 MAJOR-1 point 2).
 write_cg "$WORK/cg-orphan" 900000 1000 880000
 printf '%s\n' 1000000 >"$WORK/cg-orphan/memory.max"
 PI_MEM_BRAKE_CG=$WORK/cg-orphan PI_MEM_BRAKE_PCT=85 PI_MEM_BRAKE_INTERVAL=1 \
@@ -278,8 +348,6 @@ PI_MEM_BRAKE_HOLD_SECS=1 PI_MEM_BRAKE_COOLDOWN=1 PI_MEM_BRAKE_TERM_GRACE=2 \
 PI_BUILD_SLOT_DIR=$ORPH PI_MEM_BRAKE_LOG=$WORK/brake-orphan.log \
 timeout 10 "$BRAKE" >/dev/null 2>&1
 check "brake kills a group whose leader is dead"        "! kill -0 $orph_child 2>/dev/null"
-kill -KILL "$leader_wrapper" 2>/dev/null
-wait "$leader_wrapper" 2>/dev/null || true
 kill -KILL "-$orph_child" 2>/dev/null
 rm -f "$CHILD_PIDFILE"
 
@@ -420,7 +488,7 @@ vr_out=$(CG=$WORK/vr/cg PI_BUILD_SLOT_DIR=$WORK/vr/slots PI_BUILD_GATE_LOG=$WORK
          PI_MEM_BRAKE_LOG=$WORK/vr/brake.log DAEMON_LOG=$WORK/vr/daemon.log \
          VERIFY_SAMPLES=1 sh "$HERE/verify-runner.sh" 2>&1)
 check "verify-runner output has no shell errors"       "! printf '%s' \"\$vr_out\" | grep -qi 'illegal number'"
-check "verify-runner prints gate counters as single tokens" "printf '%s' \"\$vr_out\" | grep -q 'acquires=0 timeouts=0 slot_held=0'"
+check "verify-runner prints gate counters as single tokens" "printf '%s' \"\$vr_out\" | grep -q 'acquires=0 timeouts=0 slot_held=0 reaped=0'"
 check "verify-runner prints the working-set metric"     "printf '%s' \"\$vr_out\" | grep -q 'working_set:'"
 check "verify-runner no longer fails on memory.peak"    "! printf '%s' \"\$vr_out\" | grep -q 'FAIL  peak-memory'"
 check "verify-runner reports the legacy pidfile count as 0" "printf '%s' \"\$vr_out\" | grep -q 'legacy_pidfiles=0'"

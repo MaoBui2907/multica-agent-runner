@@ -94,6 +94,7 @@ slot_record_write() {
     printf 'starttime=%s\n' "${st:-0}"
     printf 'cmd=%s\n' "$cmd"
     printf 'since=%s\n' "$(date -u +%FT%TZ)"
+    printf 'detached=0\n'
   } >"$tmp" 2>/dev/null || return 1
   mv -f "$tmp" "$dir/slot.$slot.record" 2>/dev/null || {
     rm -f "$tmp" 2>/dev/null
@@ -101,12 +102,15 @@ slot_record_write() {
   }
 }
 
-# slot_record_load FILE — sets REC_PID REC_STARTTIME REC_CMD REC_SINCE.
+# slot_record_load FILE — sets REC_PID REC_STARTTIME REC_CMD REC_SINCE
+# REC_DETACHED (1 when the wrapper exited normally and deliberately left a live
+# process group behind, 0/missing when it died abnormally).
 slot_record_load() {
   REC_PID=""
   REC_STARTTIME=""
   REC_CMD=""
   REC_SINCE=""
+  REC_DETACHED="0"
   [ -r "$1" ] || return 1
   local k v
   while IFS='=' read -r k v; do
@@ -115,9 +119,33 @@ slot_record_load() {
       starttime) REC_STARTTIME=$v ;;
       cmd) REC_CMD=$v ;;
       since) REC_SINCE=$v ;;
+      detached) REC_DETACHED=$v ;;
     esac
   done <"$1" 2>/dev/null
   [ -n "$REC_PID" ]
+}
+
+# slot_record_mark_detached DIR SLOT PID — stamp detached=1 on *our* record.
+#
+# "Detached" means: the wrapper exited on its normal path (the build leader had
+# finished) and deliberately left a process group behind — `npm run dev`,
+# a watcher, a test server. Those must never be reaped by build-gate; they are
+# legitimate long-lived children, and killing them would break the task that
+# started them. A wrapper that dies from SIGKILL never runs this, so its record
+# stays detached=0 and the gate knows the orphan is garbage.
+slot_record_mark_detached() {
+  local dir=$1 slot=$2 pid=$3 rec tmp
+  rec=$(slot_record_file "$dir" "$slot")
+  slot_record_load "$rec" || return 1
+  # Only ever touch our own record: a recycled pid or a record another build
+  # wrote must not be mislabelled as detached.
+  [ "$REC_PID" = "$pid" ] || return 1
+  tmp="$rec.tmp.$$"
+  {
+    grep -v '^detached=' "$rec" 2>/dev/null
+    printf 'detached=1\n'
+  } >"$tmp" 2>/dev/null || { rm -f "$tmp" 2>/dev/null; return 1; }
+  mv -f "$tmp" "$rec" 2>/dev/null || { rm -f "$tmp" 2>/dev/null; return 1; }
 }
 
 # slot_owner_state PID STARTTIME — live | orphan-live | recycled | gone
@@ -173,4 +201,24 @@ slot_file_state() {
     return
   fi
   printf 'absent\n'
+}
+
+# slot_state_of DIR SLOT — like slot_file_state, but also leaves the record
+# fields (REC_PID, REC_DETACHED, …) in the *calling* shell.
+#
+# `state=$(slot_file_state …)` runs in a subshell: REC_* would be set there and
+# lost, so a caller that needs both the state and the record (the reaping
+# decision does) must use this instead.
+slot_state_of() {
+  local dir=$1 slot=$2
+  REC_PID=""
+  REC_STARTTIME=""
+  REC_CMD=""
+  REC_SINCE=""
+  REC_DETACHED="0"
+  if slot_record_load "$(slot_record_file "$dir" "$slot")"; then
+    SLOT_STATE=$(slot_owner_state "$REC_PID" "$REC_STARTTIME")
+    return 0
+  fi
+  SLOT_STATE=$(slot_file_state "$dir" "$slot")
 }

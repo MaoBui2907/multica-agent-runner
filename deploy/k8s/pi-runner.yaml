@@ -76,6 +76,14 @@ spec:
               value: "2"
             - name: PI_BUILD_WAIT_TIMEOUT
               value: "900"
+            # Orphan reaping (HYP-52): a build whose wrapper was SIGKILLed (tool
+            # watchdog, agent cancel) keeps its slot closed and is then TERMed;
+            # after this many seconds the gate escalates to KILL and only grants
+            # the slot once the process group is really gone. A record marked
+            # detached=1 (wrapper exited normally, e.g. `npm run dev`) is never
+            # reaped. Keep this well under PI_BUILD_WAIT_TIMEOUT.
+            - name: PI_BUILD_GATE_REAP_GRACE
+              value: "10"
             # memory-brake fires at this % of the cgroup limit and kills the
             # build process group only — never an agent session or the daemon.
             # The percentage applies to WORKING SET (memory.current minus

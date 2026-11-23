@@ -134,12 +134,17 @@ if [ -r "$GATE_LOG" ]; then
   acquires=$(count 'action=acquire' "$GATE_LOG")
   timeouts=$(count 'action=timeout' "$GATE_LOG")
   blocked=$(count 'action=slot-held' "$GATE_LOG")
+  reaped=$(count 'action=reap-done' "$GATE_LOG")
+  reapfailed=$(count 'action=reap-failed' "$GATE_LOG")
   p90wait=$(grep 'action=acquire' "$GATE_LOG" 2>/dev/null |
     sed -n 's/.*waited=\([0-9]*\)s.*/\1/p' | sort -n |
     awk '{a[NR]=$1} END{if(NR==0){print 0; exit} i=int((NR*9+9)/10); if(i<1)i=1; if(i>NR)i=NR; print a[i]}')
-  echo "gate:           acquires=$acquires timeouts=$timeouts slot_held=$blocked p90_wait=${p90wait:-0}s"
+  echo "gate:           acquires=$acquires timeouts=$timeouts slot_held=$blocked reaped=$reaped p90_wait=${p90wait:-0}s"
   if [ "${timeouts:-0}" -gt 0 ]; then
     warn gate-timeout "$timeouts build(s) gave up waiting for a slot (PI_BUILD_WAIT_TIMEOUT)"
+  fi
+  if [ "${reapfailed:-0}" -gt 0 ]; then
+    warn gate-reap-failed "$reapfailed orphan group(s) survived TERM+KILL — slots stay closed; inspect the pod by hand"
   fi
   if [ "${p90wait:-0}" -ge 900 ]; then
     fail gate-wait "p90 slot wait ${p90wait}s — builds queue longer than the 15 min band"
@@ -149,20 +154,22 @@ if [ -r "$GATE_LOG" ]; then
     pass gate-wait "p90 ${p90wait:-0}s"
   fi
   # A slot can be held by a build whose wrapper was killed: the record's process
-  # group is still alive, which is why the slot is not re-granted (HYP-49
-  # MAJOR-1). Count records, and how many of them still have a live leader.
+  # group is still alive, and the gate reaps it (HYP-52) or leaves it alone when
+  # the wrapper marked it detached (a deliberate `npm run dev`). Count records,
+  # live leaders, detached leftovers and legacy pid files.
   if [ -d "$STATE_DIR" ]; then
-    records=0 live=0
+    records=0 live=0 detached=0
     for rec in "$STATE_DIR"/slot.*.record; do
       [ -e "$rec" ] || continue
       records=$((records + 1))
       rpid=$(sed -n 's/^pid=//p' "$rec" 2>/dev/null | tr -dc '0-9')
       [ -n "$rpid" ] && kill -0 "$rpid" 2>/dev/null && live=$((live + 1))
+      grep -qx "detached=1" "$rec" 2>/dev/null && detached=$((detached + 1))
     done
     old=$(ls "$STATE_DIR"/slot.*.pid 2>/dev/null | wc -l | tr -dc '0-9')
-    echo "gate slots:     records=$records leader_alive=$live legacy_pidfiles=${old:-0}"
+    echo "gate slots:     records=$records leader_alive=$live detached=$detached legacy_pidfiles=${old:-0}"
     if [ "$blocked" -gt 0 ]; then
-      warn gate-slot-known "a slot was refused while its old build group was still alive (see action=slot-held)"
+      warn gate-slot-known "$blocked slot(s) were held back; a detached record (npm run dev) or an orphan under reap explains it (see action=slot-held / action=reap-orphan)"
     fi
   fi
 else

@@ -42,7 +42,18 @@
 #   * PI_BUILD_SLOTS=0 disables it without rebuilding the image;
 #   * a build that leaves a child in its own process group keeps its slot until
 #     those children exit (that is the point — they still hold memory); the
-#     brake is what ends them under pressure.
+#     brake is what ends them under pressure. If the wrapper exited normally
+#     when it left them, the record is marked detached=1 and the gate never
+#     reaps it (`npm run dev` is legitimate).
+#
+# Orphan reaping (HYP-52 AC): holding a slot forever against a build whose
+# wrapper was SIGKILLed would be a deadlock — one orphan that ignores TERM
+# blocks every later build for PI_BUILD_WAIT_TIMEOUT (900 s), and with 2 slots
+# the pod loses the ability to build. So a record whose wrapper died abnormally
+# (detached=0) is reaped: TERM to the group, wait PI_BUILD_GATE_REAP_GRACE,
+# rescan /proc by pgid, then KILL. The slot is granted only after the group has
+# no live process left; if it still has some, we keep waiting and fail with 75
+# saying the orphan could not be reaped.
 #
 # Exit codes: 127 tool not found, 75 waited PI_BUILD_WAIT_TIMEOUT for a slot.
 set -uo pipefail
@@ -51,6 +62,11 @@ SELF_NAME=$(basename "$0")
 SELF_PATH=$(readlink -f "$0" 2>/dev/null || printf '%s' "$0")
 SLOTS=${PI_BUILD_SLOTS:-2}
 WAIT_TIMEOUT=${PI_BUILD_WAIT_TIMEOUT:-900}
+# Seconds to give an orphan group between TERM and KILL. Long enough for a
+# normal build to unwind, short enough that a stuck one does not eat the whole
+# wait budget.
+REAP_GRACE=${PI_BUILD_GATE_REAP_GRACE:-10}
+case "$REAP_GRACE" in ''|*[!0-9]*) REAP_GRACE=10 ;; esac
 STATE_DIR=${PI_BUILD_SLOT_DIR:-${HOME:-/tmp}/.pi-runner/build-slots}
 LOG=${PI_BUILD_GATE_LOG:-${HOME:-/tmp}/.pi-runner/build-gate.log}
 
@@ -70,6 +86,9 @@ implicitly: a symlink named after each heavy tool sits first on PATH, so
 env:
   PI_BUILD_SLOTS        number of allowed concurrent heavy commands (default 2, 0 = disabled)
   PI_BUILD_WAIT_TIMEOUT seconds to wait for a slot before failing (default 900)
+  PI_BUILD_GATE_REAP_GRACE
+                        seconds between TERM and KILL when reaping the orphan
+                        process group of a SIGKILLed wrapper (default 10)
   PI_BUILD_SLOT_DIR     semaphore state directory (default $HOME/.pi-runner/build-slots)
   PI_BUILD_GATE_LOG     gate log file (default $HOME/.pi-runner/build-gate.log)
 EOF
@@ -127,6 +146,42 @@ run_recorded_exec() { # slot name real [args...]
   exec "$real" "$@"
 }
 
+# reap_orphan SLOT PGID — end a build whose wrapper died abnormally (record is
+# detached=0) so its slot can be used again. TERM first — a build deserves the
+# chance to flush and clean up — then KILL after PI_BUILD_GATE_REAP_GRACE. Both
+# steps and the outcome are logged so an operator can see why a build was slow:
+#   action=reap-orphan … signal=TERM | signal=KILL
+#   action=reap-done    … signal=TERM|KILL waited=Ns
+#   action=reap-failed  … (still alive after KILL)
+# Returns 0 only when the process group has no live process left; the caller
+# must not grant the slot otherwise.
+reap_orphan() {
+  local slot=$1 pgid=$2 i elapsed
+  log "action=reap-orphan slot=$slot pid=$pgid waited=0s signal=TERM reason=wrapper-died-abnormally"
+  kill -TERM "-$pgid" 2>/dev/null || kill -TERM "$pgid" 2>/dev/null
+  for ((i = 1; i <= REAP_GRACE * 5; i++)); do
+    sleep 0.2
+    if [ -z "$(pgid_members "$pgid" 2>/dev/null)" ]; then
+      log "action=reap-done slot=$slot pid=$pgid signal=TERM waited=$((i / 5))s"
+      return 0
+    fi
+  done
+  log "action=reap-orphan slot=$slot pid=$pgid waited=${REAP_GRACE}s signal=KILL reason=ignored-TERM"
+  kill -KILL "-$pgid" 2>/dev/null || kill -KILL "$pgid" 2>/dev/null
+  # KILL is delivered immediately but reaping of the task is not synchronous:
+  # rescan instead of assuming the group is gone.
+  for ((i = 1; i <= 50; i++)); do
+    elapsed=$((REAP_GRACE + i / 5))
+    if [ -z "$(pgid_members "$pgid" 2>/dev/null)" ]; then
+      log "action=reap-done slot=$slot pid=$pgid signal=KILL waited=${elapsed}s"
+      return 0
+    fi
+    sleep 0.2
+  done
+  log "action=reap-failed slot=$slot pid=$pgid signal=KILL waited=$((REAP_GRACE + 10))s (process group still alive; the slot stays closed)"
+  return 1
+}
+
 main() {
   # Internal mode, used by the wrapper below. Must be handled before tool-name
   # resolution: this process is already inside a granted slot.
@@ -171,6 +226,8 @@ main() {
   }
 
   local started=$SECONDS slot="" i state busy_logged=" " rec child
+  local build_finished=0 got_signal=0
+  local -A reap_tried=()
   while :; do
     slot=""
     for ((i = 1; i <= SLOTS; i++)); do
@@ -182,16 +239,56 @@ main() {
       # We hold the flock, but the flock only proves no *live wrapper* owns this
       # slot. A SIGKILLed wrapper hands its lock back to the kernel while the
       # build it started keeps running, so the record decides.
-      state=$(slot_file_state "$STATE_DIR" "$i")
+      # slot_state_of (not $(slot_file_state …)): the reaping decision needs
+      # REC_PID/REC_DETACHED in *this* shell, and a command substitution would
+      # load them in a subshell that vanishes.
+      slot_state_of "$STATE_DIR" "$i"
+      state=$SLOT_STATE
       case "$state" in
-        live|orphan-live|legacy-live)
+        live|orphan-live)
+          # A record whose process group is still alive. Two very different
+          # cases, and the `detached` flag is what tells them apart:
+          #  * detached=1 — the wrapper exited on its normal path and left these
+          #    children on purpose (`npm run dev`, a watcher, a test server).
+          #    Never reap: killing them would break the task that started them.
+          #  * detached=0 — the wrapper died abnormally (SIGKILL). Nobody owns
+          #    the group any more. Holding the slot forever would deadlock every
+          #    later build, so reap it (HYP-52 AC).
+          if [ "${REC_DETACHED:-0}" = "1" ]; then
+            case "$busy_logged" in
+              *" $i "*) ;;
+              *)
+                busy_logged="$busy_logged$i "
+                log "action=slot-held slot=$i state=$state pid=$REC_PID cmd=$REC_CMD since=$REC_SINCE reason=detached (wrapper exited normally and left this group; not reaping a legitimate long-lived child)"
+                ;;
+            esac
+            exec 9>&-
+            continue
+          fi
+          if [ -z "${reap_tried[$i]:-}" ]; then
+            reap_tried[$i]=1
+            if reap_orphan "$i" "$REC_PID"; then
+              log "action=reclaim slot=$i state=reaped pid=$REC_PID cmd=$name"
+              rm -f "$(slot_record_file "$STATE_DIR" "$i")" "$STATE_DIR/slot.$i.pid" "$STATE_DIR/slot.$i.owner" 2>/dev/null || true
+              slot=$i
+              break
+            fi
+            # Reap failed. Do not re-send signals in a loop: report once and
+            # keep waiting for the wait budget, then fail with a clear message.
+            busy_logged="$busy_logged$i "
+            log "action=slot-held slot=$i state=$state pid=$REC_PID cmd=$REC_CMD reason=orphan-unreaped (survived TERM and KILL; waiting for PI_BUILD_WAIT_TIMEOUT)"
+            exec 9>&-
+            continue
+          fi
+          exec 9>&-
+          continue
+          ;;
+        legacy-live)
           case "$busy_logged" in
             *" $i "*) ;;
             *)
               busy_logged="$busy_logged$i "
-              slot_record_load "$(slot_record_file "$STATE_DIR" "$i")" 2>/dev/null || true
-              local held_pid=${REC_PID:-?} held_cmd=${REC_CMD:-?} held_since=${REC_SINCE:-?}
-              log "action=slot-held slot=$i state=$state pid=$held_pid cmd=$held_cmd since=$held_since (slot not granted: its process group is still alive)"
+              log "action=slot-held slot=$i state=$state cmd=$name reason=legacy-record (no starttime: cannot verify, never killed)"
               ;;
           esac
           exec 9>&-
@@ -210,6 +307,11 @@ main() {
     if ((SECONDS - started >= WAIT_TIMEOUT)); then
       echo "build-gate: '$name' waited ${WAIT_TIMEOUT}s for one of ${SLOTS} heavy-work slots and gave up." >&2
       echo "build-gate: another build/install is still running on this runner. Retry later or ask the operator to raise PI_BUILD_SLOTS." >&2
+      for i in ${busy_logged# }; do
+        if [ "$(slot_file_state "$STATE_DIR" "$i")" = "legacy-live" ]; then
+          echo "build-gate: slot $i is held by a legacy record with no starttime; it cannot be reaped, clear it manually or rebuild the image." >&2
+        fi
+      done
       log "action=timeout cmd=$name waited=$((SECONDS - started))s slots=$SLOTS busy=${busy_logged# }"
       exit 75
     fi
@@ -247,9 +349,22 @@ main() {
     tries=$((tries + 1))
   done
   if ! slot_record_load "$rec"; then
-    log "action=record-fallback slot=$slot child=$child cmd=$name"
-    slot_record_write "$STATE_DIR" "$slot" "$child" "$name" || true
-    slot_record_load "$rec" || REC_PID=$child
+    # The child normally writes the record before exec'ing the tool, so this
+    # only happens when its write failed (unwritable state dir, unreadable
+    # /proc). Record the wrapper's view so the slot is at least recoverable —
+    # but only when $child really is the group leader: with job control
+    # (`set -m`) `setsid` forks, so $child is the short-lived parent and
+    # recording it would make slot_owner_state answer "recycled" and hand the
+    # slot to a second build while the first one still runs.
+    child_pgid=$(proc_pgid "$child" 2>/dev/null)
+    if [ -n "$child_pgid" ] && [ "$child_pgid" = "$child" ]; then
+      log "action=record-fallback slot=$slot child=$child cmd=$name"
+      slot_record_write "$STATE_DIR" "$slot" "$child" "$name" || true
+      slot_record_load "$rec" || REC_PID=$child
+    else
+      log "action=record-fallback-skipped slot=$slot child=$child pgid=${child_pgid:-gone} cmd=$name reason=child-is-not-group-leader (no record written; this build is capped by flock but not reap/brake-visible)"
+      REC_PID=$child
+    fi
   fi
 
   # Clean up on every exit path that a trap can see. It must *not* delete a
@@ -260,8 +375,24 @@ main() {
     local st
     st=$(slot_file_state "$STATE_DIR" "$slot")
     case "$st" in
-      live|orphan-live|legacy-live)
-        log "action=keep-record slot=$slot pid=${REC_PID:-$child} state=$st cmd=$name (process group still alive)"
+      live|orphan-live)
+        if [ "$build_finished" = "1" ] && [ "$got_signal" = "0" ]; then
+          # Normal exit: the build leader finished and left this process group
+          # behind on purpose. Stamp detached=1 so no later gate reaps a
+          # legitimate long-lived child.
+          if slot_record_mark_detached "$STATE_DIR" "$slot" "${REC_PID:-$child}"; then
+            log "action=keep-record slot=$slot pid=${REC_PID:-$child} state=$st detached=1 cmd=$name (wrapper exited normally; group left running on purpose)"
+            return
+          fi
+          log "action=mark-detached-failed slot=$slot pid=${REC_PID:-$child} state=$st cmd=$name (a later gate may reap this group)"
+        else
+          # Exiting on a signal: the leftover group is not a deliberate
+          # leftover, so leave detached=0 and let a later gate reap it.
+          log "action=keep-record slot=$slot pid=${REC_PID:-$child} state=$st detached=0 cmd=$name (wrapper exiting on signal; group left reapable)"
+        fi
+        ;;
+      legacy-live)
+        log "action=keep-record slot=$slot state=$st cmd=$name (legacy record, cannot verify)"
         ;;
       *)
         rm -f "$rec" "$STATE_DIR/slot.$slot.pid" "$STATE_DIR/slot.$slot.owner" 2>/dev/null || true
@@ -269,9 +400,14 @@ main() {
     esac
   }
   trap cleanup EXIT
-  trap 'kill -TERM -"${REC_PID:-$child}" 2>/dev/null || kill -TERM "${REC_PID:-$child}" 2>/dev/null' TERM INT HUP
+  build_term() {
+    got_signal=1
+    kill -TERM -"${REC_PID:-$child}" 2>/dev/null || kill -TERM "${REC_PID:-$child}" 2>/dev/null
+  }
+  trap build_term TERM INT HUP
   wait "$child"
   local rc=$?
+  build_finished=1
   trap - TERM INT HUP
 
   cleanup

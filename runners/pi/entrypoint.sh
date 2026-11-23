@@ -81,7 +81,7 @@ if [ -d /usr/local/lib/pi-runner/gate-bin ]; then
     *:/usr/local/lib/pi-runner/gate-bin:*) ;;
     *) export PATH="/usr/local/lib/pi-runner/gate-bin:$PATH" ;;
   esac
-  log "build_gate      = slots=${PI_BUILD_SLOTS:-2} wait=${PI_BUILD_WAIT_TIMEOUT:-900}s on PATH=$(command -v npm 2>/dev/null || echo none)"
+  log "build_gate      = slots=${PI_BUILD_SLOTS:-2} wait=${PI_BUILD_WAIT_TIMEOUT:-900}s reap_grace=${PI_BUILD_GATE_REAP_GRACE:-10}s on PATH=$(command -v npm 2>/dev/null || echo none)"
 else
   log "WARN: build_gate MISSING (/usr/local/lib/pi-runner/gate-bin) — heavy builds are NOT capped"
 fi

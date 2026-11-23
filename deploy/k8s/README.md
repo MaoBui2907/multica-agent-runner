@@ -159,7 +159,8 @@ kubectl -n multica get "$pod" -o jsonpath='{.metadata.ownerReferences[*].kind}/{
 WL=statefulset/multica-agent    # <- from step 2
 kubectl -n multica set env "$WL" \
   MULTICA_DAEMON_MAX_CONCURRENT_TASKS=8 \
-  PI_BUILD_SLOTS=2 PI_BUILD_WAIT_TIMEOUT=900 PI_MEM_BRAKE_PCT=85 PI_MEM_BRAKE_METRIC=working_set
+  PI_BUILD_SLOTS=2 PI_BUILD_WAIT_TIMEOUT=900 PI_BUILD_GATE_REAP_GRACE=10 \
+  PI_MEM_BRAKE_PCT=85 PI_MEM_BRAKE_METRIC=working_set
 
 kubectl -n multica rollout status "$WL"
 ```
@@ -186,7 +187,7 @@ Pod start-up should log, from `entrypoint.sh`:
 
 ```
 [entrypoint] max_concurrent  = 8
-[entrypoint] build_gate      = slots=2 wait=900s on PATH=/usr/local/lib/pi-runner/gate-bin/npm
+[entrypoint] build_gate      = slots=2 wait=900s reap_grace=10s on PATH=/usr/local/lib/pi-runner/gate-bin/npm
 [entrypoint] memory_brake    = metric=working_set pct=85 hold=20s
 ```
 
@@ -241,7 +242,7 @@ The gate re-prepends itself in `/etc/profile.d/zz-pi-runner-gate.sh` because
 `/etc/profile` in this image overwrites `PATH`, which would otherwise let
 `bash -lc 'npm install'` skip the gate.
 
-### Slot records: why the N-th build survives a killed wrapper
+### Slot records: why the N-th build survives a killed wrapper — and why it is reaped
 
 `flock` alone is not enough to bound concurrency. The kernel releases a flock
 when its holder dies, and the pi tool-watchdog does kill sessions (HYP-47 saw
@@ -257,11 +258,12 @@ pid=<process-group leader>
 starttime=<field 22 of /proc/<pid>/stat>
 cmd=<tool>
 since=<UTC>
+detached=<0|1>
 ```
 
 - the **build writes it itself** before `exec`ing the real tool, so a SIGKILL of
-the wrapper in the window between fork and record cannot produce an unrecorded
-build;
+  the wrapper in the window between fork and record cannot produce an unrecorded
+  build;
 - the wrapper never deletes a record whose **process group is still alive**
   (`live` / `orphan-live`) — that build still holds the memory the slot bounds;
 - a slot is granted only when its record's group is gone, or the pid was
@@ -271,6 +273,21 @@ build;
   is still killable, and it verifies `pgid == pid` **and** the recorded
   `starttime` first. A mismatch is logged `action=skip-reused-pid` and is never
   killed — a pid number can be reused by an unrelated process group.
+
+**Orphan reaping (HYP-52).** Holding a slot forever against a build whose
+wrapper was killed would deadlock the pod: one orphan that ignores `TERM` blocks
+every later build for `PI_BUILD_WAIT_TIMEOUT` (900 s), and with 2 slots the pod
+loses the ability to build until restart. So the record carries `detached`, and
+the gate acts on it:
+
+| Record | Means | Gate behaviour |
+| --- | --- | --- |
+| `detached=1` | the wrapper exited on its **normal** path (the build leader finished) and left a process group behind — `npm run dev`, a watcher, a test server | **never reaped.** The slot stays closed while those processes run; the brake is what ends them under memory pressure |
+| `detached=0` | the wrapper died **abnormally** (SIGKILL from the tool watchdog, agent cancel). Nobody owns the group | **reaped**: `TERM -PGID` → wait `PI_BUILD_GATE_REAP_GRACE` (default 10 s) → rescan `/proc` by pgid → `KILL -PGID`. Logged `action=reap-orphan … signal=TERM\|KILL`, then `action=reap-done`. The slot is granted only after the group has no live process left. If it somehow survives the KILL, the gate keeps waiting and fails with 75 saying the orphan could not be reaped |
+
+The distinction is what keeps the fix from killing legitimate long-lived
+children: only a wrapper that was killed before it could mark the record leaves
+a reapable orphan.
 
 Honest limits — do not read this as "heavy parallel builds are impossible now":
 
@@ -282,10 +299,12 @@ Honest limits — do not read this as "heavy parallel builds are impossible now"
 - `PI_BUILD_SLOTS=0` disables it (no image rebuild) — use as a quick rollback of
   the gate alone if it starves legitimate work;
 - a build that leaves children in its own process group keeps its slot until
-  those children exit. That is intentional (they still hold memory) but it means
-  a long-lived `npm run dev` started through the gate can close a slot; the
-  brake is what ends it under pressure, and `verify-runner` prints
-  `records=`/`leader_alive=` plus `slot_held` so it is visible;
+  those children exit: they still hold memory. That covers a deliberately
+  detached `npm run dev` (**never reaped**) *and* an orphan the gate could not
+  kill (`action=reap-failed`); in both cases the brake ends the group under
+  memory pressure, and `verify-runner` prints
+  `records=`/`leader_alive=`/`detached=` plus `slot_held=`/`reaped=` so it is
+  visible;
 - a record written by an image older than this one (`slot.N.pid`, no starttime)
   is treated as occupied but **never killed** — it cannot be verified. Rebuild
   the image to get killable records;
@@ -303,10 +322,11 @@ actually caps peak concurrency (and runs as a build step in the image, so an
 image whose gate does not cap cannot be published):
 
 ```bash
-bash runners/pi/test-build-gate.sh   # 58 assertions: cap at 1/2/3 slots, pass-through, nested
+bash runners/pi/test-build-gate.sh   # 74 assertions: cap at 1/2/3 slots, pass-through, nested
                                     # PI_BUILD_GATE_HELD, timeout exit 75, exit-code propagation,
-                                    # SIGKILL→peak concurrency <= slots, leaderless group kill,
-                                    # recycled-pid refusal, brake fires on working set not cache
+                                    # SIGKILL → reap → peak concurrency <= slots, TERM-then-KILL
+                                    # escalation, detached records never reaped, leaderless group
+                                    # kill, recycled-pid refusal, brake fires on working set
 ```
 
 ## 9. Rollback and stop thresholds
@@ -338,7 +358,8 @@ Measure with `verify-runner` (§6) on each runner. Stop and roll back on any of:
 | **Hang** — tasks not finishing without any OOM | any task whose session duration passes the p90 of 993 s *and* pod working set > 75%, or `status=aborted` sessions appearing with no oom event | HYP-47: the real failure mode at 74% of the ceiling was slowdown/hang, not OOMKill. "No error in the log" is not evidence of health |
 | CPU throttling (`throttled_usec / usage_usec`) | > 15% | CPU was already the earlier bottleneck (0.39% → 1.03% throttling from 5 → 20 tasks); throttling hurts p90 long before RAM does |
 | `build-gate` slot wait p90 | > 900 s, or any `action=timeout` recurring | concurrency is above what the pod can actually serve; the queue is doing the limiting |
-| `build-gate` `action=slot-held` | recurring, especially with `leader_alive=0` | a killed wrapper left a build group behind; the slot is correctly held but builds will queue until it ends — lower concurrency or find the orphan |
+| `build-gate` `action=reap-orphan` / `action=reap-done` | recurring, or any `action=reap-failed` | orphaned build groups are being reaped because their wrapper was SIGKILLed. A few are the price of a watchdog kill; a steady stream means sessions are being killed often — find out why. `reap-failed` means a group survived TERM+KILL and its slot stays closed |
+| `build-gate` `detached=` / `action=slot-held … reason=detached` | a long-lived child (`npm run dev`) holds a slot | legitimate and never reaped, but it does consume one of `PI_BUILD_SLOTS` until it exits; the brake ends it under memory pressure |
 | `memory-brake` kills | ≥ 1 in a day | the pod reached the brake zone; the ceiling is too close |
 
 `memory.peak` is **not** a threshold: it is the peak of `memory.current`,
