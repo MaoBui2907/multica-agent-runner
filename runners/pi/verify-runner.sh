@@ -34,7 +34,7 @@ WARN=0; FAIL=0
 pass() { printf 'PASS  %-22s %s\n' "$1" "$2"; }
 warn() { printf 'WARN  %-22s %s\n' "$1" "$2"; WARN=$((WARN + 1)); }
 fail() { printf 'FAIL  %-22s %s\n' "$1" "$2"; FAIL=$((FAIL + 1)); }
-num() { tr -dc '0-9' <"$1" 2>/dev/null; }
+num() { tr -dc '0-9' 2>/dev/null <"$1"; }
 # count <pattern> <file> — `grep -c` prints 0 *and* exits 1 when nothing
 # matches, so `x=$(grep -c ... || echo 0)` produced "0\n0" and later
 # `[ "$x" -gt 0 ]` died with "Illegal number" (HYP-49 MINOR-2). Swallow the

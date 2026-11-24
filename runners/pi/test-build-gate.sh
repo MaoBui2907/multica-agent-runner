@@ -484,10 +484,17 @@ printf 'oom_kill 0\noom_group_kill 0\n' >"$WORK/vr/cg/memory.events"
 printf 'usage_usec 1000\nthrottled_usec 10\n' >"$WORK/vr/cg/cpu.stat"
 : >"$WORK/vr/brake.log"
 : >"$WORK/vr/daemon.log"
+# The Dockerfile installs this script as /usr/local/lib/pi-runner/verify-runner
+# (no .sh suffix), so resolving only "$HERE/verify-runner.sh" silently failed
+# inside the image: sh printed "cannot open ..." and the greps below failed.
+# Resolve whichever name exists, and fail loudly if neither does.
+VERIFY_RUNNER=$HERE/verify-runner.sh
+[ -f "$VERIFY_RUNNER" ] || VERIFY_RUNNER=$HERE/verify-runner
+[ -f "$VERIFY_RUNNER" ] || { echo "FAIL test harness: verify-runner not found next to $HERE" >&2; exit 1; }
 vr_out=$(CG=$WORK/vr/cg PI_BUILD_SLOT_DIR=$WORK/vr/slots PI_BUILD_GATE_LOG=$WORK/vr/gate.log \
          PI_MEM_BRAKE_LOG=$WORK/vr/brake.log DAEMON_LOG=$WORK/vr/daemon.log \
-         VERIFY_SAMPLES=1 sh "$HERE/verify-runner.sh" 2>&1)
-check "verify-runner output has no shell errors"       "! printf '%s' \"\$vr_out\" | grep -qi 'illegal number'"
+         VERIFY_SAMPLES=1 sh "$VERIFY_RUNNER" 2>&1)
+check "verify-runner output has no shell errors"       "! printf '%s' \"\$vr_out\" | grep -qiE 'illegal number|cannot open|not found|No such file'"
 check "verify-runner prints gate counters as single tokens" "printf '%s' \"\$vr_out\" | grep -q 'acquires=0 timeouts=0 slot_held=0 reaped=0'"
 check "verify-runner prints the working-set metric"     "printf '%s' \"\$vr_out\" | grep -q 'working_set:'"
 check "verify-runner no longer fails on memory.peak"    "! printf '%s' \"\$vr_out\" | grep -q 'FAIL  peak-memory'"
