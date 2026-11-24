@@ -11,8 +11,12 @@ ARG PIBOLT_VERSION=bolt-v1.3.0
 # jq                   : tiện debug trong container
 # openssl              : pi-bolt installer verify chữ ký Ed25519 (fail-closed)
 # xz-utils             : giải nén release pi-bolt
+# python3/pip, make, g++, pkg-config, unzip/zip, rsync, file, procps, sqlite3,
+# git-lfs              : toolchain hệ thống cho agent builds (HYP-98). Deliberately
+#                        NO docker/kubectl/cmake (out of scope).
 RUN apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates curl git openssh-client jq tini openssl xz-utils \
+      python3 python3-pip make g++ pkg-config unzip zip rsync file procps sqlite3 git-lfs \
  && rm -rf /var/lib/apt/lists/*
 
 # ── non-root user (UID 1000 khớp fsGroup trong StatefulSet) ─
@@ -67,9 +71,30 @@ RUN set -eux; \
     # Defensive: no root-owned ~/.pi may be left behind in the agent's HOME.
     test ! -e /home/agent/.pi
 
+# ── gh (GitHub CLI), pinned + checksum-verified ─────────────
+# Installed from the official cli/cli release tarball (bookworm has no gh).
+# Binary lands at /usr/local/bin/gh-real (root-owned); /usr/local/bin/gh is a
+# thin wrapper that reads the token from the mounted secret at call time —
+# the token never enters the daemon env, hosts.yml, or logs.
+ARG GH_VERSION=2.105.0
+RUN set -eux; \
+    case "${TARGETARCH}" in \
+      amd64) GH_ARCH=amd64; GH_SHA256=79e7ab5db738c48777b696e374f8b428f0647debfb424f44d2f426370407fe2f ;; \
+      arm64) GH_ARCH=arm64; GH_SHA256=b1278c75107423d818f1937fd92cafc9e5e9b606631568f68d7fb816f5885a02 ;; \
+      *) echo "unsupported TARGETARCH: ${TARGETARCH}" >&2; exit 1 ;; \
+    esac; \
+    curl -fsSL "https://github.com/cli/cli/releases/download/v${GH_VERSION}/gh_${GH_VERSION}_linux_${GH_ARCH}.tar.gz" -o /tmp/gh.tgz; \
+    echo "${GH_SHA256}  /tmp/gh.tgz" | sha256sum -c -; \
+    mkdir -p /tmp/gh-extract; \
+    tar -xzf /tmp/gh.tgz -C /tmp/gh-extract --strip-components=1; \
+    install -m 0755 /tmp/gh-extract/bin/gh /usr/local/bin/gh-real; \
+    rm -rf /tmp/gh.tgz /tmp/gh-extract; \
+    /usr/local/bin/gh-real --version
+
 # ── scripts ────────────────────────────────────────────────
 COPY --chmod=0755 entrypoint.sh            /usr/local/bin/entrypoint.sh
 COPY --chmod=0755 git-credential-multica   /usr/local/bin/git-credential-multica
+COPY --chmod=0755 gh                       /usr/local/bin/gh
 COPY --chmod=0755 build-gate memory-brake  /usr/local/lib/pi-runner/
 # Shared slot-record contract (durable build pointer + /proc helpers). Both
 # build-gate and memory-brake source it, so a missing copy would silently
@@ -90,10 +115,10 @@ RUN set -eux; \
     # Resolve each candidate with gate-bin removed from PATH: once the first
     # symlink exists, `command -v` would otherwise find the gate again and
     # "discover" tools that are not really installed.
-    # The list is a superset on purpose: node:22-bookworm-slim only ships
-    # npm/npx/yarn/corepack today (no make/gcc/go/cargo/pnpm/cmake until they
-    # are apt-installed), and the loop skips whatever is absent. README §8 names
-    # the tools that actually resolve through the gate in *this* image.
+    # The list is a superset on purpose: npm/npx/yarn/corepack ship with the
+    # base image; make/gcc/g++/cc are apt-installed above (HYP-98) and get gated
+    # automatically. cargo/go/cmake/pnpm/node-gyp stay uninstalled and are
+    # skipped by the loop.
     test -r /usr/local/lib/pi-runner/slot-record.sh; \
     clean_path=$(printf '%s' "$PATH" | tr ':' '\n' | grep -v 'pi-runner/gate-bin' | paste -sd:); \
     for t in npm npx yarn corepack pnpm node-gyp make gcc g++ cc go cargo rustc cmake; do \

@@ -110,7 +110,16 @@ spec:
 | --- | --- | --- |
 | GitHub PAT | `read:packages` | kubelet pulling the private image |
 | GitHub token | repo scope | `git-credential-multica`, mounted `/run/secrets/git/github-token` |
+| GitHub token (shared) | repo scope | `gh` wrapper (`/usr/local/bin/gh` → reads the same `/run/secrets/git/github-token` at call time) |
 | Multica PAT | multica daemon auth | `entrypoint.sh` login, mounted `/run/secrets/git/multica-pat` |
+
+Two clarifications on the `gh` row: `gh` is installed as a pinned, checksum-verified
+release binary at `/usr/local/bin/gh-real`; `/usr/local/bin/gh` is a wrapper that
+reads `/run/secrets/git/github-token` into `GH_TOKEN` at call time and `exec`s
+`gh-real`. The token never enters `env` of the daemon, never lands in
+`~/.config/gh/hosts.yml` (no `gh auth login`), and is never written to logs.
+Missing/empty secret → the wrapper prints a clear error and exits non-zero.
+`gh auth status` output goes to the caller only — do not log it.
 
 Never put either token in `env`, in the manifest, or in git.
 
@@ -235,7 +244,7 @@ Two mechanisms ship in the image, both configured by env in the manifest:
 
 | Mechanism | What it does | Knob |
 | --- | --- | --- |
-| `build-gate` | The heavy tools that actually exist in this image — **`npm`, `npx`, `yarn`, `corepack`** — are symlinked into `/usr/local/lib/pi-runner/gate-bin`, first on `PATH` (the Dockerfile loops over the wider list `npm npx yarn corepack pnpm node-gyp make gcc g++ cc go cargo rustc cmake` and **skips whatever is not installed**; `node:22-bookworm-slim` ships no C/Go/Rust/cmake toolchain, so inside this image only those four are gated. Add a toolchain via `apt-get` and it is gated automatically). At most `PI_BUILD_SLOTS` of them run at once, enforced with `flock` slots. Extra builds wait, then exit 75 with a clear message after `PI_BUILD_WAIT_TIMEOUT`. | `PI_BUILD_SLOTS` (default 2), `PI_BUILD_WAIT_TIMEOUT` (900 s) |
+| `build-gate` | The heavy tools that actually exist in this image — **`npm`, `npx`, `yarn`, `corepack`, `make`, `gcc`, `g++`** — are symlinked into `/usr/local/lib/pi-runner/gate-bin`, first on `PATH` (the Dockerfile loops over the wider list `npm npx yarn corepack pnpm node-gyp make gcc g++ cc go cargo rustc cmake` and **skips whatever is not installed**; since HYP-98 the image ships `make`/`gcc`/`g++`, so they resolve through the gate too; `cc` also resolves via gcc; Go/Rust/cmake/pnpm/node-gyp remain uninstalled). At most `PI_BUILD_SLOTS` of them run at once, enforced with `flock` slots. Extra builds wait, then exit 75 with a clear message after `PI_BUILD_WAIT_TIMEOUT`. | `PI_BUILD_SLOTS` (default 2), `PI_BUILD_WAIT_TIMEOUT` (900 s) |
 | `memory-brake` | Samples the cgroup every 5 s against **working set** = `memory.current − inactive_file` (the metric k8s evicts on — *not* `memory.current`, which counts reclaimable page cache). If the working set stays above `PI_MEM_BRAKE_PCT` of `memory.max` for `PI_MEM_BRAKE_HOLD_SECS`, it TERM/KILLs the **process group** of the builds recorded by `build-gate` — never an agent session, never the daemon. Turns a whole-pod OOMKill into one killed build. | `PI_MEM_BRAKE_PCT` (85), `PI_MEM_BRAKE_METRIC` (`working_set`; `anon` or `current` for debugging), `PI_MEM_BRAKE_HOLD_SECS` (20) |
 
 The gate re-prepends itself in `/etc/profile.d/zz-pi-runner-gate.sh` because
