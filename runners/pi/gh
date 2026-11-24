@@ -1,0 +1,21 @@
+#!/bin/sh
+# gh wrapper — reads the GitHub token from the mounted secret at call time
+# and hands it to the real gh binary via GH_TOKEN. The token never enters the
+# daemon env, ~/.config/gh/hosts.yml, or logs. Mirrors git-credential-multica.
+set -eu
+
+TOKEN_FILE=/run/secrets/git/github-token
+
+if [ ! -r "$TOKEN_FILE" ]; then
+  echo "gh: cannot read $TOKEN_FILE (missing or unreadable GitHub token secret)." >&2
+  echo "gh: mount the 'git' secret (key: github-token) as described in deploy/k8s/README.md §3/§4." >&2
+  exit 1
+fi
+
+token=$(cat "$TOKEN_FILE")
+if [ -z "$token" ]; then
+  echo "gh: $TOKEN_FILE is empty — refusing to call gh without a token." >&2
+  exit 1
+fi
+
+GH_TOKEN=$token exec /usr/local/bin/gh-real "$@"
