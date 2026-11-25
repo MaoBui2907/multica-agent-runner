@@ -55,6 +55,14 @@ docker image inspect "$IMAGE" >/dev/null 2>&1 || {
   exit 1
 }
 
+# Phép thử 0440 bên dưới chỉ có nghĩa nếu process chạy bằng user thường: root
+# luôn đọc được file 0440, nên đổi `USER` trong Dockerfile sẽ làm test xanh-giả.
+if docker run --rm --entrypoint sh "$IMAGE" -c 'test "$(id -u)" = 1000' >/dev/null 2>&1; then
+  ok "image chạy uid 1000 (điều kiện để phép thử 0440 có nghĩa)"
+else
+  bad "image không chạy uid 1000 — phép thử quyền đọc 0440 không còn giá trị"
+fi
+
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/image-contract.XXXXXX")
 cleanup() { rm -rf "$TMP"; }
 trap cleanup EXIT

@@ -63,8 +63,10 @@ jobs:
 
   build:
     name: Build and push
-    # Gate thật: contract chưa PASS thì không build/push image nào.
-    needs: entrypoint-contract
+    # Gate thật: cả hai contract chưa PASS thì không build/push image nào.
+    # `image-contract` tự build local trong job của nó, không phụ thuộc `build`
+    # ⇒ không có vòng tròn. Đổi lại: publish phải chờ thêm ~3 phút build amd64.
+    needs: [entrypoint-contract, image-contract]
     # pull_request chỉ chạy gate (entrypoint-contract, image-contract); publish
     # vẫn chỉ xảy ra khi push main / tag v* / dispatch — giữ nguyên ngữ nghĩa cũ.
     if: github.event_name != 'pull_request'
