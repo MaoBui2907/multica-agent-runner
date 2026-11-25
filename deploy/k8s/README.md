@@ -102,7 +102,10 @@ Mount it `readOnly` at `/run/secrets/env` with `defaultMode: 0440` (fsGroup
 `1000` reads it); see the volume in `pi-runner.yaml`, and apply the same mount to
 the **live** workload per §6 — this file is only the reference. A missing Secret
 keeps the pod in `ContainerCreating`, while a missing *file* inside an existing
-mount only logs a WARN and the container starts normally.
+mount only logs a WARN and the container starts normally. A **syntax error** in
+this file is fatal, though: it is `source`d under `set -e`, so one bad quote
+kills the whole container (not just that variable). Run `bash -n ./runner.env`
+before creating the Secret.
 
 **Rotate:** editing the Secret does **not** reach a running container — the env
 is read once, at process start. You must `kubectl -n multica rollout restart`

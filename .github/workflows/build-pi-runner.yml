@@ -4,6 +4,9 @@ on:
   push:
     branches: [main]
     tags: ["v*"]
+  # Gate trước merge: job `image-contract` cần image build từ chính commit này.
+  # Các job publish (`build`, `verify`) tự tắt trên pull_request.
+  pull_request:
   workflow_dispatch:
     inputs:
       platforms:
@@ -37,10 +40,34 @@ jobs:
         shell: bash
         run: bash runners/pi/tests/entrypoint_test.sh
 
+  # Nghiệm thu AC3 của HYP-108 trên IMAGE THẬT: biến từ file mount (Secret
+  # /run/secrets/env/runner.env) phải tới được env của process `daemon start`
+  # trong container, uid 1000 đọc được file 0440, và MULTICA_SERVER_URL chỉ từ
+  # file là đủ start. Build local, KHÔNG push, không login GHCR.
+  image-contract:
+    name: Image contract — env file tới daemon start
+    needs: entrypoint-contract
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build image (local only)
+        shell: bash
+        run: docker build -t pi-runner:contract runners/pi
+
+      - name: Env file contract on the real image
+        shell: bash
+        run: bash runners/pi/tests/image_contract_test.sh pi-runner:contract
+
   build:
     name: Build and push
     # Gate thật: contract chưa PASS thì không build/push image nào.
     needs: entrypoint-contract
+    # pull_request chỉ chạy gate (entrypoint-contract, image-contract); publish
+    # vẫn chỉ xảy ra khi push main / tag v* / dispatch — giữ nguyên ngữ nghĩa cũ.
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     outputs:
@@ -111,6 +138,7 @@ jobs:
   verify:
     name: Verify runtime contract (${{ matrix.platform }})
     needs: build
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     strategy:

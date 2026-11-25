@@ -2,10 +2,10 @@
 # Kiểm hành vi của runners/pi/entrypoint.sh mà không cần docker, không cần root.
 #
 # Cách làm: copy entrypoint.sh vào temp, chỉ rewrite các hằng số đường dẫn
-# (PAT_FILE, GH_TOKEN_FILE, WS_ROOT) sang temp, rồi chạy với một PATH toàn stub
-# (`multica`, `pi`, `pi-bolt`, `git`). Stub `multica` ghi lại argv của từng lần
-# gọi, nên test khẳng định được entrypoint đi tới `daemon start` và KHÔNG chọn
-# workspace nào.
+# (PAT_FILE, GH_TOKEN_FILE, WS_ROOT, RUNNER_ENV_FILE) sang temp, rồi chạy với
+# một PATH toàn stub (`multica`, `pi`, `pi-bolt`, `git`). Stub `multica` ghi lại
+# argv của từng lần gọi, nên test khẳng định được entrypoint đi tới `daemon
+# start` và KHÔNG chọn workspace nào.
 set -euo pipefail
 
 REPO_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)
@@ -103,7 +103,7 @@ new_case() {
   CASE_ENV_FILE="$CASE_DIR/runner.env"
   mkdir -p "$CASE_DIR/home" "$CASE_DIR/ws"
   : > "$CASE_ARGV"
-  # Chỉ ba hằng số đường dẫn; phần logic giữ nguyên byte-for-byte.
+  # Chỉ bốn hằng số đường dẫn; phần logic giữ nguyên byte-for-byte.
   sed \
     -e "s|^PAT_FILE=.*|PAT_FILE=$CASE_DIR/multica-pat|" \
     -e "s|^GH_TOKEN_FILE=.*|GH_TOKEN_FILE=$CASE_DIR/github-token|" \
@@ -111,7 +111,7 @@ new_case() {
     -e "s|^RUNNER_ENV_FILE=.*|RUNNER_ENV_FILE=$CASE_ENV_FILE|" \
     "$ENTRYPOINT" > "$CASE_DIR/entrypoint.sh"
   chmod +x "$CASE_DIR/entrypoint.sh"
-  # Bắt buộc: ba hằng số đường dẫn phải thực sự trỏ vào temp trước khi chạy case.
+  # Bắt buộc: bốn hằng số đường dẫn phải thực sự trỏ vào temp trước khi chạy case.
   rewrite_ok "PAT_FILE=$CASE_DIR/multica-pat"
   rewrite_ok "GH_TOKEN_FILE=$CASE_DIR/github-token"
   rewrite_ok "WS_ROOT=$CASE_DIR/ws"
