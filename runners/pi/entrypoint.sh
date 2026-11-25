@@ -1,14 +1,48 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+log() { echo "[entrypoint] $*"; }
+die() { echo "[entrypoint] FATAL: $*" >&2; exit 1; }
+
+# ── 0a. Env file (HYP-108) ──────────────────────────────────
+# Một file KEY=value mount từ Secret, source lúc container start — giống systemd
+# `EnvironmentFile=`. Phải nằm TRƯỚC check MULTICA_SERVER_URL để biến đó cũng có
+# thể khai trong file.
+#
+# Phạm vi ảnh hưởng: `exec multica daemon start` bên dưới thừa hưởng env này,
+# nên MỌI agent run trên pod đều thấy các biến trong file. Env riêng của từng
+# agent (`custom_env`) được daemon append SAU env của container ⇒ agent-level
+# thắng khi trùng tên.
+#
+# KHÔNG đặt creds GitHub/Multica ở đây: repo cố ý đi đường file token
+# (/run/secrets/git/multica-pat, github-token) + `git-credential-multica` +
+# wrapper `gh`, để rotate token không cần restart pod. Env file chỉ dành cho
+# creds của agent.
+#
+# File thiếu/không đọc được ⇒ WARN rồi đi tiếp. Contract "chỉ cần
+# MULTICA_SERVER_URL + PAT để start" phải giữ nguyên.
+RUNNER_ENV_FILE="${RUNNER_ENV_FILE:-/run/secrets/env/runner.env}"
+if [ -r "$RUNNER_ENV_FILE" ]; then
+  # set -a: mọi assignment trong file được export cho daemon con.
+  # set +u: file có thể nhắc biến chưa set; không được chết vì `set -u`.
+  set +u
+  set -a
+  # shellcheck source=/dev/null  # đường dẫn runtime, shellcheck không theo được
+  . "$RUNNER_ENV_FILE"
+  set +a
+  set -u
+  # Chỉ log đường dẫn + số key; KHÔNG bao giờ log giá trị.
+  env_keys=$(grep -cE '^[A-Za-z_][A-Za-z0-9_]*=' "$RUNNER_ENV_FILE" || true)
+  log "env_file        = $RUNNER_ENV_FILE (${env_keys:-0} keys)"
+else
+  log "WARN: env_file $RUNNER_ENV_FILE không đọc được — bỏ qua"
+fi
+
 : "${MULTICA_SERVER_URL:?MULTICA_SERVER_URL is required}"
 
 PAT_FILE=/run/secrets/git/multica-pat
 GH_TOKEN_FILE=/run/secrets/git/github-token
 WS_ROOT="${MULTICA_WORKSPACES_ROOT:-/home/agent/workspaces}"
-
-log() { echo "[entrypoint] $*"; }
-die() { echo "[entrypoint] FATAL: $*" >&2; exit 1; }
 
 # ── 0. Tiền kiểm ────────────────────────────────────────────
 log "multica=$(multica version 2>/dev/null || echo unknown)"

@@ -84,6 +84,46 @@ symlink chain and produced `[entrypoint] pi=MISSING`. The image also no longer
 depends on that chain, but masking `$HOME` still breaks the daemon workspace
 under `/home/agent/workspaces`.
 
+## 3c. Agent env file (`/run/secrets/env/runner.env`)
+
+Optional. `entrypoint.sh` sources `$RUNNER_ENV_FILE` (default
+`/run/secrets/env/runner.env`) with `set -a` before the daemon starts, so the
+daemon inherits those variables and passes them to every agent run. Compose's
+`env_file:` reads the same file, no code involved.
+
+```bash
+chmod 600 ./runner.env
+kubectl -n multica create secret generic runner-env \
+  --from-file=runner.env=./runner.env
+shred -u ./runner.env   # or rm -f
+```
+
+Mount it `readOnly` at `/run/secrets/env` with `defaultMode: 0440` (fsGroup
+`1000` reads it); see the volume in `pi-runner.yaml`, and apply the same mount to
+the **live** workload per §6 — this file is only the reference. A missing Secret
+keeps the pod in `ContainerCreating`, while a missing *file* inside an existing
+mount only logs a WARN and the container starts normally. A **syntax error** in
+this file is fatal, though: it is `source`d under `set -e`, so one bad quote
+kills the whole container (not just that variable). Run `bash -n ./runner.env`
+before creating the Secret.
+
+**Rotate:** editing the Secret does **not** reach a running container — the env
+is read once, at process start. You must `kubectl -n multica rollout restart`
+the workload, and that kills every task currently running on the pod. Pick a
+quiet window.
+
+**Scope:** the variables are visible to **every agent on the pod**. Creds that
+belong to one agent go through `multica agent env set` instead (agent env is
+appended after the container env, so it wins on name clashes). Also note that
+keys starting with `MULTICA_` never reach the agent process — the daemon strips
+them and rebuilds its own — so do not name agent creds `MULTICA_*`.
+
+**Never** put `GITHUB_TOKEN` or the Multica PAT in this file. The
+git credential helper and the `gh` wrapper read the **file**
+`/run/secrets/git/github-token`; a `GITHUB_TOKEN` in the env file makes section 3
+take the `GITHUB_TOKEN` branch only, with no token file to fall back on when you
+rotate. Keep the file pattern.
+
 ## 4. Image pull Secret for private GHCR
 
 The GHCR package is private, so the kubelet needs credentials to pull it. This
@@ -195,10 +235,15 @@ sessions, then `PASS` / `WARN` / `FAIL` per threshold (§9).
 Pod start-up should log, from `entrypoint.sh`:
 
 ```
+[entrypoint] env_file        = /run/secrets/env/runner.env (3 keys)
 [entrypoint] max_concurrent  = 8
 [entrypoint] build_gate      = slots=2 wait=900s reap_grace=10s on PATH=/usr/local/lib/pi-runner/gate-bin/npm
 [entrypoint] memory_brake    = metric=working_set pct=85 hold=20s
 ```
+
+`env_file` prints the path and the number of keys loaded — never the values. If
+the file is absent you get `WARN: env_file ... không đọc được — bỏ qua` and the
+container starts anyway (only `MULTICA_SERVER_URL` + the PAT are required).
 
 If you see `WARN: build_gate MISSING` or `WARN: memory_brake disabled`, the image
 is older than the manifest — rebuild before trusting the concurrency change.
@@ -388,7 +433,7 @@ No docker and no root needed for the entrypoint behaviour test:
 
 ```bash
 bash -n runners/pi/entrypoint.sh
-bash runners/pi/tests/entrypoint_test.sh   # 4 behaviour cases, stubs only
+bash runners/pi/tests/entrypoint_test.sh   # 9 behaviour cases, stubs only
 shellcheck runners/pi/entrypoint.sh
 actionlint .github/workflows/build-pi-runner.yml
 kubeconform -strict -summary deploy/k8s/pi-runner.yaml
