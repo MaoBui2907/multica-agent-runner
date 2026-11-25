@@ -33,15 +33,17 @@ bad() { printf 'FAIL  %s\n' "$*" >&2; FAILS=$((FAILS + 1)); }
 
 # ── default path ↔ manifest (minor 2 của HYP-110) ────────────
 # Không cần docker: đổi mountPath hoặc tên key trong Secret thì phải đỏ.
-if grep -qF 'mountPath: /run/secrets/env' "$MANIFEST"; then
-  ok "manifest mount '/run/secrets/env'"
+# Regex phải NEO hai đầu: `grep -F 'mountPath: /run/secrets/env'` khớp cả
+# `/run/secrets/env2` ⇒ xanh-giả (CTO FAIL vòng 1).
+if grep -qE '^[[:space:]]*mountPath: /run/secrets/env$' "$MANIFEST"; then
+  ok "manifest mount đúng '/run/secrets/env' (neo cả dòng)"
 else
-  bad "manifest không có 'mountPath: /run/secrets/env' (test mount vào $ENV_DST sẽ lạc)"
+  bad "manifest không có dòng mountPath: /run/secrets/env (test mount vào $ENV_DST sẽ lạc)"
 fi
-if grep -qF 'RUNNER_ENV_FILE:-/run/secrets/env/runner.env' "$ENTRYPOINT"; then
-  ok "entrypoint default RUNNER_ENV_FILE khớp mount /run/secrets/env/runner.env"
+if grep -qE '^RUNNER_ENV_FILE="\$\{RUNNER_ENV_FILE:-/run/secrets/env/runner\.env\}"$' "$ENTRYPOINT"; then
+  ok "entrypoint default RUNNER_ENV_FILE khớp mount /run/secrets/env/runner.env (neo cả dòng)"
 else
-  bad "entrypoint không còn default /run/secrets/env/runner.env"
+  bad "entrypoint không còn default RUNNER_ENV_FILE=\${RUNNER_ENV_FILE:-$ENV_DST}"
 fi
 
 command -v docker >/dev/null 2>&1 || {
