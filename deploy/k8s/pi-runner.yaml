@@ -103,6 +103,17 @@ spec:
             - name: multica-git
               mountPath: /run/secrets/git
               readOnly: true
+            # Shared agent env (HYP-108): entrypoint.sh sources
+            # /run/secrets/env/runner.env at start, the daemon inherits it, so
+            # every agent run on this pod sees those variables. Per-agent creds
+            # go through `agent env set` instead (agent env wins on name clash).
+            # Never put GitHub/Multica tokens here — those keep the file-token
+            # path above so they rotate without a pod restart. See
+            # deploy/k8s/README.md §3c. This file is a reference: apply the
+            # mount to the live workload (§6), do not apply this manifest.
+            - name: runner-env
+              mountPath: /run/secrets/env
+              readOnly: true
           resources:
             requests:
               cpu: 250m
@@ -128,4 +139,11 @@ spec:
         - name: multica-git
           secret:
             secretName: multica-git
+            defaultMode: 0440
+        # Optional: if the Secret does not exist the pod stays in
+        # ContainerCreating (a missing Secret volume is fatal, unlike the
+        # entrypoint's WARN for a missing file). Create it first (§3c).
+        - name: runner-env
+          secret:
+            secretName: runner-env
             defaultMode: 0440
