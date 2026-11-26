@@ -61,6 +61,27 @@ jobs:
         shell: bash
         run: bash runners/pi/tests/image_contract_test.sh pi-runner:contract
 
+      - name: Media toolchain — ffmpeg gated, ffprobe not (uid 1000)
+        shell: bash
+        run: bash runners/pi/tests/media_toolchain_test.sh pi-runner:contract
+
+      # Negative control: base image không có ffmpeg, nên đúng các phép thử trên
+      # phải FAIL ở đó. Step này xanh ⇒ assertion ở trên không xanh-giả.
+      - name: Media toolchain control — must fail on the bare base image
+        shell: bash
+        run: bash runners/pi/tests/media_toolchain_test.sh node:22-bookworm-slim --expect-missing
+
+      # Dung lượng: đo, không đoán (HYP-165 D3). Số này là số thật của image
+      # vừa build, và Installed-Size của đúng các package ffmpeg kéo theo.
+      - name: Measure image size and ffmpeg footprint
+        shell: bash
+        run: |
+          docker image inspect --format 'pi-runner:contract size = {{.Size}} bytes' pi-runner:contract
+          docker image inspect --format 'node:22-bookworm-slim size = {{.Size}} bytes' node:22-bookworm-slim
+          docker run --rm --entrypoint sh pi-runner:contract -c "ffmpeg -version | head -1; ffprobe -version | head -1"
+          docker run --rm --entrypoint sh pi-runner:contract -c \
+            "dpkg-query -W -f='\${Installed-Size} \${Package}\n' ffmpeg 'libav*' 'libsw*' 'libpostproc*' | sort -k2"
+
   build:
     name: Build and push
     # Gate thật: cả hai contract chưa PASS thì không build/push image nào.
