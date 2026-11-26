@@ -96,6 +96,23 @@ RUN set -eux; \
     rm -rf /tmp/gh.tgz /tmp/gh-extract; \
     /usr/local/bin/gh-real --version
 
+# ── TTS: python stack cho engine VI (HYP-167, spec v2) ─────
+# Một engine cho mỗi ngôn ngữ, không fallback; engine + model dir nằm trong
+# engines.conf (xem tts/tts). VI = VieNeu-TTS v3 Nano (Apache-2.0, ONNX/CPU,
+# torch-free). Model vendor lúc build + pin sha256 ⇒ runtime không tải gì.
+ARG VIENEU_VERSION=3.8.5
+# Không bao giờ chạm Hub lúc chạy: model đã nằm trong image.
+ENV HF_HUB_OFFLINE=1 HF_HUB_DISABLE_TELEMETRY=1
+COPY tts/requirements.txt /tmp/tts-requirements.txt
+RUN set -eux; \
+    # --no-deps cho vieneu: metadata của nó kéo gradio/librosa/pandas/PyMuPDF,
+    # đường infer v3nano không import gói nào trong số đó (requirements.txt ghi
+    # rõ cái nào thật sự cần).
+    pip3 install --no-cache-dir --break-system-packages --no-deps "vieneu==${VIENEU_VERSION}"; \
+    pip3 install --no-cache-dir --break-system-packages -r /tmp/tts-requirements.txt; \
+    rm -f /tmp/tts-requirements.txt; \
+    python3 -c 'import vieneu, onnxruntime, soundfile, soxr, sea_g2p; print("tts: python deps ok")'
+
 # ── scripts ────────────────────────────────────────────────
 COPY --chmod=0755 entrypoint.sh            /usr/local/bin/entrypoint.sh
 COPY --chmod=0755 git-credential-multica   /usr/local/bin/git-credential-multica
@@ -110,6 +127,44 @@ COPY --chmod=0755 verify-runner.sh         /usr/local/lib/pi-runner/verify-runne
 # /etc/profile overwrites PATH in this image, which would drop the gate for
 # login shells (`bash -lc`). Re-prepend it there too.
 COPY --chmod=0644 gate-profile.sh          /etc/profile.d/zz-pi-runner-gate.sh
+# TTS CLI + self-check (engine của từng ngôn ngữ: xem engines.conf).
+COPY --chmod=0755 tts/tts                  /usr/local/bin/tts
+COPY --chmod=0755 tts/tts_vi.py            /usr/local/lib/pi-runner/tts/tts_vi.py
+COPY --chmod=0755 tests/tts_test.sh        /usr/local/lib/pi-runner/tests/tts_test.sh
+# ── TTS: model VI vendor + pin sha256 + config ─────────────
+ARG VIENEU_REPO=pnnbao-ump/VieNeu-TTS-v3-Nano
+RUN set -eux; \
+    TTS_DIR=/usr/local/lib/pi-runner/tts; \
+    MODEL_DIR="$TTS_DIR/models/vieneu-v3nano"; \
+    mkdir -p "$MODEL_DIR" "$TTS_DIR/voices"; \
+    # Chỉ 6 file của đường infer (preset voice). Các graph cloning
+    # (speaker/codec/reference encoder + denoiser) không dùng ⇒ không vendor.
+    for spec in \
+      "text_encoder.onnx 204f02cccae1f16ccb2d3840f05721a37fe250b82cbd456337a0ccb49615e4bf" \
+      "duration_predictor.onnx 20fd7fa60006d0a48ee82e0451b3f920d2052588c083c756cce669f3947c0a68" \
+      "vector_estimator.onnx c6c1d4398ca35d3ad1bd3f0459413d1b975d09e7f2f3a2b4493a7b92bbf6ce93" \
+      "codec_decoder.onnx b0ab15e7828a39d53679e25b1ba4ba415a61311307202a6323130b9e1cc3029d" \
+      "config.json 3762f1716fd8d7a1451ddf2e051c03b0a341e8adda4f1dbd0db0ae9777514e56" \
+      "constants.npz 7c011938effe41687a9af85107a31a040dfcf0fb3d0f048ec10f4fb65c1a8829"; do \
+      set -- $spec; \
+      curl -fsSL -o "$MODEL_DIR/$1" "https://huggingface.co/${VIENEU_REPO}/resolve/main/$1"; \
+      echo "$2  $MODEL_DIR/$1" | sha256sum -c -; \
+    done; \
+    # Voice table lấy từ chính wheel vieneu (nguồn duy nhất) để CLI validate
+    # --voice bằng sh, không phải import engine.
+    python3 -c "import json,pathlib,vieneu; a=pathlib.Path(vieneu.__file__).parent/'assets'/'voices_v3_nano.json'; d=json.loads(a.read_text(encoding='utf-8')); pathlib.Path('$TTS_DIR/voices/vi.txt').write_text('\\n'.join(d['presets'])+'\\n', encoding='utf-8'); print('tts: vi voices', len(d['presets']))"; \
+    # Config là chỗ duy nhất khai báo engine/model của từng ngôn ngữ. Chưa có
+    # dòng `en`: engine EN chưa được CTO khoá ⇒ `tts --lang en` exit 3.
+    { \
+      echo '# lang  engine        model-dir'; \
+      echo "vi      vieneu-nano   $MODEL_DIR"; \
+    } > "$TTS_DIR/engines.conf"; \
+    # Smoke build-time: import + tổng hợp thật, offline, trong chính image.
+    printf 'Xin chào.\n' | python3 "$TTS_DIR/tts_vi.py" --model-dir "$MODEL_DIR" --out /tmp/tts-smoke.wav; \
+    head -c 4 /tmp/tts-smoke.wav | grep -q RIFF; \
+    rm -f /tmp/tts-smoke.wav
+
+
 
 # ── heavy-work gate (HYP-48) ───────────────────────────────
 # Symlink only tools that actually exist in this image, so adding a toolchain

@@ -1,0 +1,156 @@
+#!/bin/sh
+# tts — offline text → WAV. Two independent per-language engines, no shared
+# fallback: a language is never read by another language's engine or model.
+#
+# Engine + model for each language come from $TTS_HOME/engines.conf, so swapping
+# an engine or a voice model is a config/data change, not a CLI change:
+#
+#   # lang  engine        model-dir
+#   vi      vieneu-nano   /usr/local/lib/pi-runner/tts/models/vieneu-v3nano
+#
+# Exit: 0 ok · 1 empty text (no output file) · 2 bad arguments (missing -o,
+# missing/unknown --lang, unknown --voice) · 3 engine for that language
+# unavailable (missing config, weights or deps — never another language's
+# engine). stdout stays empty; engine logs and RTF go to stderr.
+set -eu
+
+TTS_HOME=${TTS_HOME:-/usr/local/lib/pi-runner/tts}
+CONF="$TTS_HOME/engines.conf"
+PY=${TTS_PYTHON:-/usr/bin/python3}
+
+usage() {
+  cat >&2 <<'EOF'
+usage: tts --lang vi|en -o OUT.wav [--voice NAME] [TEXT ...]
+
+  --lang L      language of the voice: vi or en, required (no implicit default)
+  -o, --out F   output WAV (24 kHz mono 16-bit), required
+      --voice N voice of that language's model; default per engine
+  -h, --help    this help
+
+No TEXT (or TEXT is "-") → text is read from stdin, for long scripts.
+Voice names per language: /usr/local/lib/pi-runner/tts/voices/<lang>.txt
+Engines/models: $TTS_HOME/engines.conf (default /usr/local/lib/pi-runner/tts).
+EOF
+}
+
+out=
+lang=
+voice=
+pos=
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --lang)     [ $# -ge 2 ] || { echo "tts: --lang needs a value" >&2; exit 2; }; lang=$2; shift 2 ;;
+    -o|--out)   [ $# -ge 2 ] || { echo "tts: $1 needs a file argument" >&2; exit 2; }; out=$2; shift 2 ;;
+    --voice)    [ $# -ge 2 ] || { echo "tts: --voice needs a value" >&2; exit 2; }; voice=$2; shift 2 ;;
+    -h|--help)  usage; exit 0 ;;
+    -)          shift ;;  # "-" = read stdin, same as omitting TEXT
+    -*)         echo "tts: unknown option: $1" >&2; usage; exit 2 ;;
+    *)          pos="${pos:+$pos }$1"; shift ;;
+  esac
+done
+
+[ -n "$out" ] || { echo "tts: -o/--out is required" >&2; usage; exit 2; }
+if [ -z "$lang" ]; then
+  echo "tts: --lang is required (vi or en); refusing to guess a language" >&2
+  usage
+  exit 2
+fi
+case "$lang" in
+  vi|en) ;;
+  *) echo "tts: --lang must be vi or en, got '$lang'" >&2; usage; exit 2 ;;
+esac
+
+text=$pos
+if [ -z "$text" ]; then
+  text=$(cat) || { echo "tts: failed to read text from stdin" >&2; exit 1; }
+fi
+
+# Nothing to say: refuse before creating any file, so a caller never gets a
+# valid-looking empty WAV in a video timeline.
+case "$text" in
+  *[![:space:]]*) ;;
+  *) echo "tts: empty text — nothing to synthesize" >&2; exit 1 ;;
+esac
+
+# ── engine/model for this language (config, not code) ───────
+engine=
+model_dir=
+if [ -r "$CONF" ]; then
+  while IFS=' 	' read -r l e m x || [ -n "${l:-}" ]; do
+    case "$l" in ''|'#'*) continue ;; esac
+    if [ "$l" = "$lang" ]; then engine=$e; model_dir=$m; break; fi
+  done < "$CONF"
+fi
+# Per-language env override: lets tests (and an operator) point one language at
+# another model dir without touching the shipped config.
+case "$lang" in
+  vi) model_dir=${TTS_VI_MODEL:-$model_dir} ;;
+  en) model_dir=${TTS_EN_MODEL:-$model_dir} ;;
+esac
+
+if [ -z "$engine" ]; then
+  echo "tts: engine for --lang $lang is not available in this image (no '$lang' line in $CONF)." >&2
+  echo "tts: refusing to synthesize $lang with another language's engine." >&2
+  exit 3
+fi
+
+# Voice names come from the engine's own voice table, shipped next to the CLI.
+voices="$TTS_HOME/voices/$lang.txt"
+if [ -n "$voice" ]; then
+  if [ ! -r "$voices" ]; then
+    echo "tts: voice list for --lang $lang missing ($voices) — engine not installed correctly." >&2
+    exit 3
+  fi
+  if ! grep -qxF "$voice" "$voices"; then
+    echo "tts: unknown --voice '$voice' for --lang $lang." >&2
+    echo "tts: valid voices: $(tr '\n' ' ' < "$voices")" >&2
+    exit 2
+  fi
+fi
+
+# Write to a temp file next to the target and rename on success: a failure
+# half-way through synthesis must not leave a truncated WAV behind.
+outdir=$(dirname -- "$out")
+tmp="$outdir/.$(basename -- "$out").tts.$$"
+cleanup() { if [ -n "$tmp" ]; then rm -f "$tmp"; fi; }
+trap cleanup EXIT
+trap 'exit 130' INT TERM
+
+# `touch`, not `: >`: a redirection error on a POSIX special builtin makes the
+# shell exit 2 with its own message instead of reaching the check below.
+if ! touch "$tmp" 2>/dev/null; then
+  tmp=
+  echo "tts: cannot write to $outdir" >&2
+  exit 1
+fi
+
+case "$engine" in
+  vieneu-nano)
+    [ -n "$model_dir" ] || { echo "tts: no model dir configured for --lang $lang" >&2; exit 3; }
+    [ -d "$model_dir" ] || { echo "tts: model dir for --lang $lang not found: $model_dir" >&2; exit 3; }
+    [ -x "$PY" ] || { echo "tts: python3 not found at $PY" >&2; exit 3; }
+    set -- "$TTS_HOME/tts_vi.py" --model-dir "$model_dir" --out "$tmp"
+    if [ -n "$voice" ]; then set -- "$@" --voice "$voice"; fi
+    rc=0
+    printf '%s\n' "$text" | "$PY" "$@" 1>&2 || rc=$?
+    if [ "$rc" -ne 0 ]; then
+      echo "tts: engine 'vieneu-nano' failed for --lang $lang (exit $rc)" >&2
+      # 2 = the engine rejected the voice name, anything else = engine unavailable.
+      [ "$rc" -eq 2 ] && exit 2
+      exit 3
+    fi
+    ;;
+  *)
+    echo "tts: engine '$engine' (configured for --lang $lang) is not implemented in this image" >&2
+    exit 3
+    ;;
+esac
+
+[ -s "$tmp" ] || { echo "tts: engine produced no audio" >&2; exit 3; }
+
+if ! mv -f "$tmp" "$out"; then
+  echo "tts: cannot move output into place: $out" >&2
+  exit 1
+fi
+tmp=
