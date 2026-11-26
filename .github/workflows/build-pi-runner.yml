@@ -91,7 +91,7 @@ jobs:
         run: |
           mkdir -p tts-evidence
           chmod 777 tts-evidence
-          docker run --rm --network none -v "$PWD/tts-evidence:/out" \
+          docker run --rm --network none --entrypoint sh -v "$PWD/tts-evidence:/out" \
             pi-runner:contract /usr/local/lib/pi-runner/tests/tts_image_evidence.sh
           ls -l tts-evidence
 
