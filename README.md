@@ -56,14 +56,15 @@ by the `en` engine or vice versa.
 
 ### Engines and voices
 
-| Lang | Engine | Model | License | Installed at |
-| --- | --- | --- | --- | --- |
-| `vi` | [VieNeu-TTS](https://huggingface.co/pnnbao-ump/VieNeu-TTS-v3-Nano) `v3nano` (ONNX Runtime, CPU, torch-free) | VieNeu-TTS v3 Nano, 269 MB, 24 kHz | Apache-2.0 | `/usr/local/lib/pi-runner/tts/models/vieneu-v3nano` |
-| `en` | — not chosen yet — | — | — | — |
+| Lang | Engine | Model | License | Released | Installed at |
+| --- | --- | --- | --- | --- | --- |
+| `vi` | [VieNeu-TTS](https://huggingface.co/pnnbao-ump/VieNeu-TTS-v3-Nano) `v3nano` (ONNX Runtime, CPU, torch-free) | VieNeu-TTS v3 Nano, 269 MB, 24 kHz | Apache-2.0 | 2026-09-04 | `/usr/local/lib/pi-runner/tts/models/vieneu-v3nano` |
+| `en` | — not chosen yet — | — | — | — | — |
 
 English has no engine in this image yet: the engine is still being selected, so
-`tts --lang en` exits `3` with a clear message. Adding it is a config + Dockerfile
-change only, no CLI change (see below).
+`tts --lang en` exits `3` with a clear message. The engine kind it will use is not
+implemented either — see "Changing a voice or an engine" below for exactly what a
+new engine costs.
 
 Vietnamese voices (11, all from the model's own preset table —
 `/usr/local/lib/pi-runner/tts/voices/vi.txt`): `Adam`, `Ái Hân`, `Mỹ Duyên`,
@@ -80,11 +81,20 @@ to an engine and a model directory:
 vi      vieneu-nano   /usr/local/lib/pi-runner/tts/models/vieneu-v3nano
 ```
 
-The CLI dispatches on the `engine` column, so a new language or a different engine
-is a new line plus its weights — no change to `tts` or to the tests. `TTS_HOME`
-relocates the whole tree (engine code, models, `engines.conf`); `TTS_VI_MODEL` /
-`TTS_EN_MODEL` override one language's model directory (used by the test suite to
-simulate a missing model).
+What that column buys you, and what it does not:
+
+- **Different model directory or voice for a language** — edit `engines.conf` (or
+  point `TTS_VI_MODEL` / `TTS_EN_MODEL` at it). No change to `tts`, no change to
+  the tests.
+- **A different *engine kind*** (anything other than `vieneu-nano`) — the CLI
+  dispatches with `case "$engine"` inside `runners/pi/tts/tts`, so a new kind means
+  one new `case` branch there (plus its weights and a `engines.conf` line). The
+  argument parsing, validation, exit codes, atomic write and every test stay as
+  they are; the branch is small because the CLI owns none of the synthesis logic.
+- **A new language** — a new `engines.conf` line, a `voices/<lang>.txt` table, and
+  an engine kind that supports it.
+
+`TTS_HOME` relocates the whole tree (engine code, models, `engines.conf`).
 
 ### Size added to the image
 

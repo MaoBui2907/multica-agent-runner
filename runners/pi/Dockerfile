@@ -131,9 +131,6 @@ COPY --chmod=0644 gate-profile.sh          /etc/profile.d/zz-pi-runner-gate.sh
 COPY --chmod=0755 tts/tts                  /usr/local/bin/tts
 COPY --chmod=0755 tts/tts_vi.py            /usr/local/lib/pi-runner/tts/tts_vi.py
 COPY --chmod=0755 tests/tts_test.sh        /usr/local/lib/pi-runner/tests/tts_test.sh
-# /etc/profile overwrites PATH in this image, which would drop the gate for
-# login shells (`bash -lc`). Re-prepend it there too.
-COPY --chmod=0644 gate-profile.sh          /etc/profile.d/zz-pi-runner-gate.sh
 # ── TTS: model VI vendor + pin sha256 + config ─────────────
 ARG VIENEU_REPO=pnnbao-ump/VieNeu-TTS-v3-Nano
 RUN set -eux; \
