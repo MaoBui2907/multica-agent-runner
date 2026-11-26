@@ -1,0 +1,1 @@
+Hello, this is the English voice sample for our product demo video. We are building an AI assistant that manages your daily work: it summarizes your meetings, reminds you before a deadline, and answers customer questions in seconds. Every day, thousands of people open the app, create a task, and let the assistant handle the rest. Open the full demo below to hear more.

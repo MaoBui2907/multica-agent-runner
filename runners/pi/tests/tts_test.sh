@@ -4,9 +4,9 @@
 # Thuần POSIX sh + od (không mạng, không python ngoài chính CLI): assert trên
 # header WAV thật, không chỉ "exit 0".
 #
-# EN hiện chưa có engine (CTO chưa khoá engine EN) ⇒ case EN ở dạng SKIP có ghi
-# chú: nó khẳng định exit 3 + không tạo file + không fallback sang giọng VI.
-# Khi engines.conf có dòng `en`, cùng case đó tự chuyển sang nghiệm thu WAV thật.
+# EN hiện có engine (Supertonic 3) ⇒ case EN nghiệm thu WAV thật: exit 0, 44.1kHz,
+# mono 16-bit, > 1s. Không-fallback hai chiều vẫn được kiểm bằng case
+# TTS_VI_MODEL/TTS_EN_MODEL=/nonexistent (exit 3, không tạo file).
 set -eu
 
 TTS=${TTS_BIN:-/usr/local/bin/tts}
@@ -43,6 +43,11 @@ conf_has() { [ -r "$CONF" ] && grep -qE "^[[:space:]]*$1[[:space:]]" "$CONF"; }
 
 printf '# tts self-check (%s, TTS_HOME=%s)\n' "$TTS" "$TTS_HOME"
 
+# engines.conf phải khai cả hai ngôn ngữ: thiếu dòng nào là image thiếu engine đó.
+for l in vi en; do
+  conf_has "$l" && ok "engines.conf: có dòng '$l'" || bad "engines.conf: thiếu dòng '$l'"
+done
+
 # ── 1. VI: WAV thật, 24 kHz mono 16-bit, > 1s, stdout sạch ──
 rc=$(printf 'Xin chào, đây là bản kiểm tra giọng đọc tiếng Việt của runner.\n' \
      | run vi "$TTS" --lang vi -o "$tmp/vi.wav")
@@ -59,22 +64,19 @@ else
   sed 's/^/     | /' "$tmp/vi.err" >&2 || true
 fi
 
-# ── 2. EN: chưa có engine ⇒ exit 3, không file, không fallback ─
+# ── 2. EN: Supertonic 3 — WAV thật 44.1 kHz mono 16-bit, > 1s ─
 rc=$(printf 'Hello, this is the English check.\n' | run en "$TTS" --lang en -o "$tmp/en.wav")
-if conf_has en; then
-  if [ "$rc" = 0 ] && is_wav "$tmp/en.wav"; then
-    ok "en: exit 0 + RIFF/WAVE ($(seconds "$tmp/en.wav")s @ $(u32 "$tmp/en.wav" 24) Hz)"
-    [ -s "$tmp/en.out" ] && bad "en: stdout phải rỗng" || ok "en: stdout rỗng"
-  else
-    bad "en: exit $rc hoặc output không phải WAV"
-    sed 's/^/     | /' "$tmp/en.err" >&2 || true
-  fi
+if [ "$rc" = 0 ] && is_wav "$tmp/en.wav"; then
+  ok "en: exit 0 + RIFF/WAVE"
+  [ "$(u32 "$tmp/en.wav" 24)" = 44100 ] && ok "en: 44100 Hz" || bad "en: sample rate $(u32 "$tmp/en.wav" 24) != 44100"
+  [ "$(u16 "$tmp/en.wav" 22)" = 1 ]     && ok "en: mono"      || bad "en: không mono"
+  [ "$(u16 "$tmp/en.wav" 34)" = 16 ]    && ok "en: 16-bit"    || bad "en: không 16-bit"
+  secs=$(seconds "$tmp/en.wav")
+  [ "$secs" -ge 1 ] && ok "en: ${secs}s (> 1s)" || bad "en: duration ${secs}s, cần > 1s"
+  [ -s "$tmp/en.out" ] && bad "en: stdout phải rỗng" || ok "en: stdout rỗng"
 else
-  [ "$rc" = 3 ] && ok "en: exit 3 (chưa có engine EN — đúng chốt hiện tại)" \
-                || bad "en: exit $rc, cần 3 khi chưa có engine"
-  grep -qi "not available" "$tmp/en.err" && ok "en: thông điệp rõ" || bad "en: thiếu thông điệp"
-  [ -f "$tmp/en.wav" ] && bad "en: vẫn tạo file" || ok "en: không tạo file"
-  skip "en: nghiệm thu WAV thật — bật lại khi engines.conf có dòng 'en'"
+  bad "en: exit $rc hoặc output không phải WAV"
+  sed 's/^/     | /' "$tmp/en.err" >&2 || true
 fi
 
 # ── 3. text rỗng → exit 1, KHÔNG tạo file ───────────────────
@@ -105,6 +107,18 @@ TTS_VI_MODEL=/nonexistent/model-dir "$TTS" --lang vi -o "$tmp/nomodel.wav" "xin 
   > "$tmp/nomodel.out" 2> "$tmp/nomodel.err" || rc=$?
 [ "$rc" = 3 ] && ok "thiếu model VI: exit 3" || bad "thiếu model VI: exit $rc, cần 3"
 [ -f "$tmp/nomodel.wav" ] && bad "thiếu model VI: vẫn tạo file" || ok "thiếu model VI: không tạo file"
+
+# ── 5b. engine EN không khả dụng → exit 3, KHÔNG fallback sang VI ──
+rc=0
+TTS_EN_MODEL=/nonexistent/model-dir "$TTS" --lang en -o "$tmp/nomodel-en.wav" "hello" \
+  > "$tmp/nomodel-en.out" 2> "$tmp/nomodel-en.err" || rc=$?
+[ "$rc" = 3 ] && ok "thiếu model EN: exit 3" || bad "thiếu model EN: exit $rc, cần 3"
+[ -f "$tmp/nomodel-en.wav" ] && bad "thiếu model EN: vẫn tạo file" || ok "thiếu model EN: không tạo file"
+grep -qi "supertonic3" "$tmp/nomodel-en.err" && bad "thiếu model EN: dùng engine VI để đọc tiếng Anh" \
+                                             || ok "thiếu model EN: không fallback engine VI"
+# VI vẫn phải chạy sau một lần EN hỏng: hai engine độc lập, không state chung.
+rc=$(printf 'Xin chào.\n' | run vi-after-en "$TTS" --lang vi -o "$tmp/vi-after-en.wav")
+[ "$rc" = 0 ] && ok "VI sau khi EN hỏng: exit 0" || bad "VI sau khi EN hỏng: exit $rc, cần 0"
 
 # ── 6. không ghi được output → != 0, không rác ──────────────
 # root bỏ qua quyền thư mục nên case này chỉ có nghĩa với uid thường (image

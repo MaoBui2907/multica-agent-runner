@@ -28,13 +28,14 @@ run never downloads anything (`HF_HUB_OFFLINE=1`).
 tts --lang vi -o out.wav "Xin chào, đây là bản tin hôm nay."     # default voice "Mai Anh"
 tts --lang vi --voice "Trúc Ly" -o out.wav "..."
 tts --lang vi -o out.wav < script.txt                            # text from stdin
-tts --lang en -o out.wav "Hello"                                 # not available yet, see below
+tts --lang en -o out.wav "Hello, this is the English voice."     # default voice "M1"
+tts --lang en --voice F1 -o out.wav "..."
 ```
 
 | Flag | Meaning |
 | --- | --- |
 | `--lang vi\|en` | language of the voice — **required**, no implicit default |
-| `-o`, `--out FILE` | output WAV, 24 kHz mono 16-bit PCM — **required** |
+| `-o`, `--out FILE` | output WAV, mono 16-bit PCM (24 kHz for `vi`, 44.1 kHz for `en`) — **required** |
 | `--voice NAME` | voice of that language's model (see the list per language below) |
 | `-h`, `--help` | usage |
 
@@ -59,12 +60,46 @@ by the `en` engine or vice versa.
 | Lang | Engine | Model | License | Released | Installed at |
 | --- | --- | --- | --- | --- | --- |
 | `vi` | [VieNeu-TTS](https://huggingface.co/pnnbao-ump/VieNeu-TTS-v3-Nano) `v3nano` (ONNX Runtime, CPU, torch-free) | VieNeu-TTS v3 Nano, 269 MB, 24 kHz | Apache-2.0 | 2026-09-04 | `/usr/local/lib/pi-runner/tts/models/vieneu-v3nano` |
-| `en` | — not chosen yet — | — | — | — | — |
+| `en` | [Supertonic 3](https://huggingface.co/Supertone/supertonic-3) `supertonic3` (ONNX Runtime, CPU, `supertonic` SDK) | Supertonic 3, 381 MB, 44.1 kHz | code MIT, weights OpenRAIL-M | 2026-05-06 | `/usr/local/lib/pi-runner/tts/models/supertonic3` |
 
-English has no engine in this image yet: the engine is still being selected, so
-`tts --lang en` exits `3` with a clear message. The engine kind it will use is not
-implemented either — see "Changing a voice or an engine" below for exactly what a
-new engine costs.
+The two engines are independent: `vi` text is never read by the English model and
+vice versa, and a missing engine for one language exits `3` instead of falling
+back to the other.
+
+**`en` sample rate is 44.1 kHz** — the model's native output rate
+(`ae.sample_rate` in `onnx/tts.json`), written without resampling. `tts_test.sh`
+asserts `44100` for `en` and `24000` for `vi`, so a resample added later has to
+change the test and this line together.
+
+### English licence and conditions of use
+
+Supertonic 3 ships as **code under MIT** (the `supertonic` SDK and
+[supertone-inc/supertonic](https://github.com/supertone-inc/supertonic) examples)
+and **weights under OpenRAIL-M** ([LICENSE](https://huggingface.co/Supertone/supertonic-3/blob/main/LICENSE),
+released 2026-05-06). What that means here:
+
+- **Allowed**: commercial use of the generated audio, including voiceover for a
+  product demo video — OpenRAIL-M has no non-commercial restriction.
+- **Not allowed**: impersonating a real person, cloning someone's voice without
+  consent, or any deceptive / fraudulent use of the output.
+- **Redistribution**: shipping the weights (e.g. in a derived image) keeps this
+  licence attached; the OpenRAIL-M terms and the original licence file travel
+  with the weights.
+
+`vi` (Apache-2.0) has no such conditions beyond its own licence.
+
+English voices (10, all from the model's own preset table —
+`/usr/local/lib/pi-runner/tts/voices/en.txt`): `M1` (default), `M2`–`M5`,
+`F1`–`F5`. Synthesis uses 4 flow-matching steps (`tts_en.py --steps`), enough to
+land RTF ≈ 1 on a 4-vCPU runner; the model card benchmarks 2 steps.
+
+### Fallback for `en` (not installed)
+
+If Supertonic 3 ever blows the runner budget measured on the real image
+(**warm RTF > 2 or peak RSS > 900 MB**), the documented plan B is piper
+`en_US-libritts_r` — **conditional only**, never a silent swap: the numbers go to
+the issue first, and a piper `en` engine would be a new `case` plus weights, not
+a config edit.
 
 Vietnamese voices (11, all from the model's own preset table —
 `/usr/local/lib/pi-runner/tts/voices/vi.txt`): `Adam`, `Ái Hân`, `Mỹ Duyên`,
@@ -79,6 +114,7 @@ to an engine and a model directory:
 ```
 # lang  engine        model-dir
 vi      vieneu-nano   /usr/local/lib/pi-runner/tts/models/vieneu-v3nano
+en      supertonic3   /usr/local/lib/pi-runner/tts/models/supertonic3
 ```
 
 What that column buys you, and what it does not:
@@ -86,11 +122,12 @@ What that column buys you, and what it does not:
 - **Different model directory or voice for a language** — edit `engines.conf` (or
   point `TTS_VI_MODEL` / `TTS_EN_MODEL` at it). No change to `tts`, no change to
   the tests.
-- **A different *engine kind*** (anything other than `vieneu-nano`) — the CLI
-  dispatches with `case "$engine"` inside `runners/pi/tts/tts`, so a new kind means
-  one new `case` branch there (plus its weights and a `engines.conf` line). The
-  argument parsing, validation, exit codes, atomic write and every test stay as
-  they are; the branch is small because the CLI owns none of the synthesis logic.
+- **A different *engine kind*** (anything other than `vieneu-nano` / `supertonic3`)
+  — the CLI dispatches on that column inside `runners/pi/tts/tts`, so a new kind
+  means one new `case` branch mapping it to a python driver (plus its weights and
+  an `engines.conf` line). The argument parsing, validation, exit codes, atomic
+  write and every test stay as they are; the branch is small because the CLI owns
+  none of the synthesis logic.
 - **A new language** — a new `engines.conf` line, a `voices/<lang>.txt` table, and
   an engine kind that supports it.
 
@@ -98,14 +135,15 @@ What that column buys you, and what it does not:
 
 ### Size added to the image
 
-~269 MB of model weights plus ~265 MB of the python stack (onnxruntime dominates),
-i.e. roughly **535 MB** on top of the base image — measured with `du -sh` inside the
-tree the image ships, since `docker image ls` is not available on every build host.
+~650 MB of model weights (269 MB `vi` + 381 MB `en`) plus ~265 MB of the python
+stack (onnxruntime dominates), i.e. roughly **915 MB** on top of the base image —
+measured with `du -sh` inside the image, since `docker image ls` is not available
+on every build host.
 
 ### Limits
 
 - Text → audio only. There is **no step that puts the audio into a video** (no
   timeline, muxing or subtitles) — that is a separate issue.
 - One voice at a time, no SSML, no per-word timings, preset voices only.
-- CPU only; peak RSS ~570 MB per call for `vi`, so it stays under the runner's
-  memory brake.
+- CPU only; peak RSS ~570 MB per call for `vi` and ~600 MB for `en`, so both stay
+  under the runner's memory brake.
