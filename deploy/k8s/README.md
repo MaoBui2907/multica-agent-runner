@@ -289,7 +289,7 @@ Two mechanisms ship in the image, both configured by env in the manifest:
 
 | Mechanism | What it does | Knob |
 | --- | --- | --- |
-| `build-gate` | The heavy tools that actually exist in this image — **`npm`, `npx`, `yarn`, `corepack`, `make`, `gcc`, `g++`** — are symlinked into `/usr/local/lib/pi-runner/gate-bin`, first on `PATH` (the Dockerfile loops over the wider list `npm npx yarn corepack pnpm node-gyp make gcc g++ cc go cargo rustc cmake` and **skips whatever is not installed**; since HYP-98 the image ships `make`/`gcc`/`g++`, so they resolve through the gate too; `cc` also resolves via gcc; Go/Rust/cmake/pnpm/node-gyp remain uninstalled). At most `PI_BUILD_SLOTS` of them run at once, enforced with `flock` slots. Extra builds wait, then exit 75 with a clear message after `PI_BUILD_WAIT_TIMEOUT`. | `PI_BUILD_SLOTS` (default 2), `PI_BUILD_WAIT_TIMEOUT` (900 s) |
+| `build-gate` | The heavy tools that actually exist in this image — **`npm`, `npx`, `yarn`, `corepack`, `make`, `gcc`, `g++`, `ffmpeg`** — are symlinked into `/usr/local/lib/pi-runner/gate-bin`, first on `PATH` (the Dockerfile loops over the wider list `npm npx yarn corepack pnpm node-gyp make gcc g++ cc go cargo rustc cmake ffmpeg` and **skips whatever is not installed**; since HYP-98 the image ships `make`/`gcc`/`g++`, so they resolve through the gate too; `cc` also resolves via gcc; Go/Rust/cmake/pnpm/node-gyp remain uninstalled). `ffmpeg` is gated on purpose (HYP-165): one runaway encode would OOM-kill every task on the pod, while the gate caps concurrent encodes at `PI_BUILD_SLOTS` and makes their process group killable by `memory-brake`. **`ffprobe` is deliberately NOT gated** — it is cheap and called per probe, so gating it would only queue probes behind builds; it stays at `/usr/bin/ffprobe`. At most `PI_BUILD_SLOTS` of them run at once, enforced with `flock` slots. Extra builds wait, then exit 75 with a clear message after `PI_BUILD_WAIT_TIMEOUT`. | `PI_BUILD_SLOTS` (default 2), `PI_BUILD_WAIT_TIMEOUT` (900 s) |
 | `memory-brake` | Samples the cgroup every 5 s against **working set** = `memory.current − inactive_file` (the metric k8s evicts on — *not* `memory.current`, which counts reclaimable page cache). If the working set stays above `PI_MEM_BRAKE_PCT` of `memory.max` for `PI_MEM_BRAKE_HOLD_SECS`, it TERM/KILLs the **process group** of the builds recorded by `build-gate` — never an agent session, never the daemon. Turns a whole-pod OOMKill into one killed build. | `PI_MEM_BRAKE_PCT` (85), `PI_MEM_BRAKE_METRIC` (`working_set`; `anon` or `current` for debugging), `PI_MEM_BRAKE_HOLD_SECS` (20) |
 
 The gate re-prepends itself in `/etc/profile.d/zz-pi-runner-gate.sh` because
@@ -434,12 +434,21 @@ No docker and no root needed for the entrypoint behaviour test:
 ```bash
 bash -n runners/pi/entrypoint.sh
 bash runners/pi/tests/entrypoint_test.sh   # 9 behaviour cases, stubs only
-shellcheck runners/pi/entrypoint.sh
+bash runners/pi/tests/media_toolchain_test.sh <image>              # ffmpeg gated / ffprobe not (needs docker)
+bash runners/pi/tests/media_toolchain_test.sh <image> --expect-missing  # negative control, must fail on a bare base image
+shellcheck runners/pi/entrypoint.sh runners/pi/tests/media_toolchain_test.sh
 actionlint .github/workflows/build-pi-runner.yml
 kubeconform -strict -summary deploy/k8s/pi-runner.yaml
 bash runners/pi/test-build-gate.sh    # gate + brake behaviour, no cluster needed
 sh -n runners/pi/verify-runner.sh
 ```
+
+The `image-contract` job also runs `media_toolchain_test.sh` against the image
+it just built, plus the `--expect-missing` control against
+`node:22-bookworm-slim` (the base image, which has no ffmpeg) — that control
+only goes green when the tool assertions fail there, and it prints the measured
+image size, the `ffmpeg -version` line and the `dpkg-query` Installed-Size of the
+ffmpeg packages.
 
 The `entrypoint-contract` job in `build-pi-runner.yml` runs the same test on
 every push to `main`, on a `v*` tag, and on `workflow_dispatch` — a push to a

@@ -14,9 +14,14 @@ ARG PIBOLT_VERSION=bolt-v1.3.0
 # python3/pip, make, g++, pkg-config, unzip/zip, rsync, file, procps, sqlite3,
 # git-lfs              : toolchain hệ thống cho agent builds (HYP-98). Deliberately
 #                        NO docker/kubectl/cmake (out of scope).
+# ffmpeg               : media probe/transcode/cắt/đóng gói (HYP-165); `ffprobe`
+#                        đi kèm trong cùng package Debian. Không pin version
+#                        (bản vá codec tới qua bookworm-security). Deliberately
+#                        NO ffmpeg-full, no GPU encode, no imagemagick.
 RUN apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates curl git openssh-client jq tini openssl xz-utils \
       python3 python3-pip make g++ pkg-config unzip zip rsync file procps sqlite3 git-lfs \
+      ffmpeg \
  && rm -rf /var/lib/apt/lists/*
 
 # ── non-root user (UID 1000 khớp fsGroup trong StatefulSet) ─
@@ -119,20 +124,28 @@ RUN set -eux; \
     # base image; make/gcc/g++/cc are apt-installed above (HYP-98) and get gated
     # automatically. cargo/go/cmake/pnpm/node-gyp stay uninstalled and are
     # skipped by the loop.
+    # ffmpeg is gated on purpose (HYP-165): the pod runs memory.oom.group=1 with
+    # swap.max=0, so one runaway encode kills every task on the pod; the gate
+    # caps it at PI_BUILD_SLOTS concurrent encodes and hands its process group
+    # to memory-brake. `ffprobe` stays UNGATED (cheap, called per probe).
     test -r /usr/local/lib/pi-runner/slot-record.sh; \
     clean_path=$(printf '%s' "$PATH" | tr ':' '\n' | grep -v 'pi-runner/gate-bin' | paste -sd:); \
-    for t in npm npx yarn corepack pnpm node-gyp make gcc g++ cc go cargo rustc cmake; do \
+    for t in npm npx yarn corepack pnpm node-gyp make gcc g++ cc go cargo rustc cmake ffmpeg; do \
       PATH=$clean_path command -v "$t" >/dev/null 2>&1 || continue; \
       ln -sfn /usr/local/lib/pi-runner/build-gate "/usr/local/lib/pi-runner/gate-bin/$t"; \
     done; \
     ls -l /usr/local/lib/pi-runner/gate-bin; \
-    # Build-time assertions: a heavy tool must resolve through the gate in a
+    # Build-time assertions: a gated tool must resolve through the gate in a
     # non-login shell AND in a login shell (which is where /etc/profile wipes
     # PATH — the reason gate-profile.sh exists). An image where either path
     # escapes the gate is not shippable.
-    command -v npm | grep -qx /usr/local/lib/pi-runner/gate-bin/npm; \
-    bash -lc 'command -v npm' | grep -qx /usr/local/lib/pi-runner/gate-bin/npm; \
-    sh -lc 'command -v npm' | grep -qx /usr/local/lib/pi-runner/gate-bin/npm; \
+    for t in npm ffmpeg; do \
+      command -v "$t" | grep -qx "/usr/local/lib/pi-runner/gate-bin/$t"; \
+      bash -lc "command -v $t" | grep -qx "/usr/local/lib/pi-runner/gate-bin/$t"; \
+      sh -lc "command -v $t" | grep -qx "/usr/local/lib/pi-runner/gate-bin/$t"; \
+    done; \
+    # ffprobe must NOT be gated (HYP-165): it still resolves to the real binary.
+    test "$(command -v ffprobe)" = /usr/bin/ffprobe; \
     # Build-time gate self-check: the test suite must pass in the image, not
     # only on a laptop (it is the only proof the semaphore really caps). HOME is
     # redirected so the root-run tests cannot leave root-owned state under
