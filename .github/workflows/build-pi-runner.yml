@@ -69,7 +69,12 @@ jobs:
       # phải FAIL ở đó. Step này xanh ⇒ assertion ở trên không xanh-giả.
       - name: Media toolchain control — must fail on the bare base image
         shell: bash
-        run: bash runners/pi/tests/media_toolchain_test.sh node:22-bookworm-slim --expect-missing
+        # Base image lấy từ FROM của Dockerfile để control không lệch khỏi base
+        # thật; pull tường minh vì build của job này không để lại tag base.
+        run: |
+          BASE=$(sed -n 's/^FROM \([^ ]*\).*/\1/p' runners/pi/Dockerfile | head -n 1)
+          docker pull "$BASE"
+          bash runners/pi/tests/media_toolchain_test.sh "$BASE" --expect-missing
 
       # Dung lượng: đo, không đoán (HYP-165 D3). Số này là số thật của image
       # vừa build, và Installed-Size của đúng các package ffmpeg kéo theo.
