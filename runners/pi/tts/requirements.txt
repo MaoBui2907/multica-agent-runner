@@ -1,0 +1,16 @@
+# Runtime deps of the VI engine: VieNeu-TTS v3 Nano (ONNX/CPU, torch-free).
+#
+# vieneu itself is installed with --no-deps (see Dockerfile): its metadata pulls
+# gradio, librosa, pandas, PyMuPDF … and the v3nano inference path imports none
+# of them. Everything it does import is pinned here, with the version verified
+# against a real synthesis run:
+#   vieneu → base.py: huggingface_hub, soundfile, soxr, librosa(optional)
+#            v3nano.py: onnxruntime, soundfile
+#            vieneu_utils/phonemize_text.py: sea_g2p
+numpy==2.4.6
+onnxruntime==1.32.0
+soundfile==0.14.0
+cffi==2.1.1
+soxr==1.1.0
+sea-g2p==0.11.0
+huggingface_hub==2.4.0
