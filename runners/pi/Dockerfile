@@ -102,6 +102,13 @@ COPY --chmod=0755 build-gate memory-brake  /usr/local/lib/pi-runner/
 COPY --chmod=0644 slot-record.sh           /usr/local/lib/pi-runner/
 COPY --chmod=0755 test-build-gate.sh gate-profile.sh /usr/local/lib/pi-runner/
 COPY --chmod=0755 verify-runner.sh         /usr/local/lib/pi-runner/verify-runner
+# TTS CLI + self-check. Engine và model từng ngôn ngữ chưa cài: spec HYP-167
+# đang được chốt lại (2 engine độc lập, model riêng cho vi và en). Khi có
+# engine+model, chúng vào /usr/local/lib/pi-runner/tts/{<engine>,engines.conf} và
+# một `RUN /usr/local/lib/pi-runner/tests/tts_test.sh` được thêm ở đây — cùng
+# kiểu test-build-gate.sh — để image không load nổi model là không build được.
+COPY --chmod=0755 tts                      /usr/local/bin/tts
+COPY --chmod=0755 tests/tts_test.sh        /usr/local/lib/pi-runner/tests/tts_test.sh
 # /etc/profile overwrites PATH in this image, which would drop the gate for
 # login shells (`bash -lc`). Re-prepend it there too.
 COPY --chmod=0644 gate-profile.sh          /etc/profile.d/zz-pi-runner-gate.sh

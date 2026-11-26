@@ -1,0 +1,145 @@
+#!/bin/sh
+# tts — offline text → WAV. No network, no keys, no GPU.
+#
+# Engine + voice model for each language come from $TTS_HOME/engines.conf, so a
+# new voice, a bigger model or a second engine is a config/data change, not a
+# change to this script:
+#
+#   # lang  engine  model                              extra args
+#   vi      piper   /usr/local/lib/pi-runner/tts/vi.onnx
+#   en      piper   /usr/local/lib/pi-runner/tts/en.onnx
+#
+# One language is never served by another language's engine or model: if the
+# requested language has no configured engine, tts fails loudly (exit 1) instead
+# of falling back.
+#
+# Exit: 0 ok · 1 runtime (no engine for that lang, missing model, empty text,
+# write failure — no output file is left behind) · 2 usage.
+# stdout stays empty so `tts ... | ...` and `x=$(tts ...)` are safe.
+set -eu
+
+TTS_HOME=${TTS_HOME:-/usr/local/lib/pi-runner/tts}
+CONF="$TTS_HOME/engines.conf"
+
+usage() {
+  cat >&2 <<'EOF'
+usage: tts -o OUT.wav --lang vi|en [--voice N] [TEXT ...]
+
+  -o, --out FILE   output WAV, required
+      --lang L     language of the voice: vi or en, required (no implicit default)
+      --voice N    speaker id of that language's model (default 0)
+  -h, --help       show this help
+
+No TEXT (or TEXT is "-") → text is read from stdin, for long scripts.
+Engines/models per language: /usr/local/lib/pi-runner/tts/engines.conf
+Env: TTS_HOME=<tts dir> (engine + models + engines.conf).
+EOF
+}
+
+out=
+voice=0
+lang=
+pos=
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -o|--out)   [ $# -ge 2 ] || { echo "tts: $1 needs a file argument" >&2; exit 2; }; out=$2; shift 2 ;;
+    --lang)     [ $# -ge 2 ] || { echo "tts: --lang needs a value" >&2; exit 2; }; lang=$2; shift 2 ;;
+    --voice)    [ $# -ge 2 ] || { echo "tts: --voice needs a number" >&2; exit 2; }; voice=$2; shift 2 ;;
+    -h|--help)  usage; exit 0 ;;
+    -)          shift ;;  # "-" = read stdin, same as omitting TEXT
+    -*)         echo "tts: unknown option: $1" >&2; usage; exit 2 ;;
+    *)          pos="${pos:+$pos }$1"; shift ;;
+  esac
+done
+
+[ -n "$out" ] || { echo "tts: -o/--out is required" >&2; usage; exit 2; }
+if [ -z "$lang" ]; then
+  echo "tts: --lang is required (vi or en); refusing to guess a voice" >&2
+  usage
+  exit 2
+fi
+case "$lang" in
+  vi|en) ;;
+  *) echo "tts: --lang must be vi or en, got '$lang'" >&2; usage; exit 2 ;;
+esac
+
+case "$voice" in
+  ''|*[!0-9]*) echo "tts: --voice must be a non-negative number, got '$voice'" >&2; exit 2 ;;
+esac
+
+text=$pos
+if [ -z "$text" ]; then
+  text=$(cat) || { echo "tts: failed to read text from stdin" >&2; exit 1; }
+fi
+
+# Nothing to say: refuse before creating any file, so a caller never gets a
+# valid-looking empty WAV in a video timeline.
+case "$text" in
+  *[![:space:]]*) ;;
+  *) echo "tts: empty text — nothing to synthesize" >&2; exit 1 ;;
+esac
+
+# ── locate the engine + model for this language ─────────────
+engine=
+model=
+extra=
+if [ -r "$CONF" ]; then
+  while IFS=' 	' read -r l e m x || [ -n "${l:-}" ]; do
+    case "$l" in ''|'#'*) continue ;; esac
+    if [ "$l" = "$lang" ]; then
+      engine=$e; model=$m; extra=${x:-}
+      break
+    fi
+  done < "$CONF"
+fi
+
+[ -n "$engine" ] || {
+  echo "tts: no engine configured for --lang $lang (looked in $CONF)." >&2
+  echo "tts: add a '<lang> <engine> <model>' line there; refusing to use another language's voice." >&2
+  exit 1
+}
+
+# Write to a temp file next to the target and rename on success: a failure
+# half-way through synthesis must not leave a truncated WAV behind.
+outdir=$(dirname -- "$out")
+tmp="$outdir/.$(basename -- "$out").tts.$$"
+cleanup() { if [ -n "$tmp" ]; then rm -f "$tmp"; fi; }
+trap cleanup EXIT
+trap 'exit 130' INT TERM
+
+# `touch`, not `: >`: a redirection error on a POSIX special builtin makes the
+# shell exit 2 with its own message instead of reaching the check below.
+if ! touch "$tmp" 2>/dev/null; then
+  tmp=
+  echo "tts: cannot write to $outdir" >&2
+  exit 1
+fi
+
+# `piper` is the only engine kind wired so far; a conf line naming any other
+# kind is rejected loudly rather than silently ignored.
+case "$engine" in
+  piper)
+    [ -r "$model" ] || { echo "tts: model for --lang $lang not found: $model" >&2; exit 1; }
+    [ -x "$TTS_HOME/piper/piper" ] || { echo "tts: piper not found at $TTS_HOME/piper/piper" >&2; exit 1; }
+    # $extra is deliberately unquoted: it is the per-voice extra flags column.
+    if ! printf '%s\n' "$text" \
+         | "$TTS_HOME/piper/piper" --model "$model" --output_file "$tmp" \
+             --espeak_data "$TTS_HOME/piper/espeak-ng-data" --speaker "$voice" $extra 1>&2; then
+      echo "tts: piper failed for --lang $lang" >&2
+      exit 1
+    fi
+    ;;
+  *)
+    echo "tts: engine '$engine' (configured for --lang $lang) is not supported by this image" >&2
+    exit 1
+    ;;
+esac
+
+[ -s "$tmp" ] || { echo "tts: no audio produced" >&2; exit 1; }
+
+if ! mv -f "$tmp" "$out"; then
+  echo "tts: cannot move output into place: $out" >&2
+  exit 1
+fi
+tmp=
