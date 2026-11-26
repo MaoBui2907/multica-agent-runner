@@ -1,0 +1,117 @@
+#!/bin/sh
+# tts — offline text → WAV. No network, no keys, no GPU.
+#   vi (default): piper + vi_VN-vivos-x_low  → 16 kHz mono 16-bit
+#   en          : bundled espeak-ng          → 22.05 kHz mono 16-bit
+# Exit: 0 ok · 1 bad input / runtime failure · 2 usage. stdout stays empty.
+set -eu
+
+TTS_HOME=${TTS_HOME:-/usr/local/lib/pi-runner/tts}
+MODEL=${TTS_MODEL:-$TTS_HOME/vi_VN-vivos-x_low.onnx}
+PIPER="$TTS_HOME/piper/piper"
+ESPEAK="$TTS_HOME/piper/espeak-ng"
+ESPEAK_DATA="$TTS_HOME/piper/espeak-ng-data"
+
+usage() {
+  cat >&2 <<'EOF'
+usage: tts -o OUT.wav [--voice N] [--lang vi|en] [TEXT ...]
+
+  -o, --out FILE   output WAV, required
+      --voice N    speaker 0..64 of the vi model (default 0; ignored for en)
+      --lang L     vi (default, piper, 16 kHz) or en (espeak-ng, 22.05 kHz)
+  -h, --help       show this help
+
+No TEXT (or TEXT is "-") → text is read from stdin, one long script per call.
+Env: TTS_MODEL=/path/voice.onnx (default vi_VN-vivos-x_low), TTS_HOME=<tts dir>.
+EOF
+}
+
+out=
+voice=0
+lang=vi
+pos=
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -o|--out)   [ $# -ge 2 ] || { echo "tts: $1 needs a file argument" >&2; exit 2; }; out=$2; shift 2 ;;
+    --voice)    [ $# -ge 2 ] || { echo "tts: --voice needs a number" >&2; exit 2; }; voice=$2; shift 2 ;;
+    --lang)     [ $# -ge 2 ] || { echo "tts: --lang needs a value" >&2; exit 2; }; lang=$2; shift 2 ;;
+    -h|--help)  usage; exit 0 ;;
+    -)          shift ;;  # "-" = read stdin, same as omitting TEXT
+    -*)         echo "tts: unknown option: $1" >&2; usage; exit 2 ;;
+    *)          pos="${pos:+$pos }$1"; shift ;;
+  esac
+done
+
+[ -n "$out" ] || { echo "tts: -o/--out is required" >&2; usage; exit 2; }
+
+case "$voice" in
+  ''|*[!0-9]*) echo "tts: --voice must be a number 0..64, got '$voice'" >&2; exit 2 ;;
+esac
+[ "$voice" -le 64 ] || { echo "tts: --voice must be 0..64, got $voice" >&2; exit 2; }
+
+case "$lang" in
+  en|en-*|en_*) lang=en ;;
+  vi|vi-*|vi_*) lang=vi ;;
+  *) echo "tts: --lang must be vi or en, got '$lang'" >&2; exit 2 ;;
+esac
+
+text=$pos
+if [ -z "$text" ]; then
+  text=$(cat) || { echo "tts: failed to read text from stdin" >&2; exit 1; }
+fi
+
+# Nothing to say: refuse before creating any file, so a caller never gets a
+# valid-looking empty WAV in a video timeline.
+case "$text" in
+  *[![:space:]]*) ;;
+  *) echo "tts: empty text — nothing to synthesize" >&2; exit 1 ;;
+esac
+
+if [ "$lang" = en ]; then
+  [ -x "$ESPEAK" ] || { echo "tts: espeak-ng not found at $ESPEAK" >&2; exit 1; }
+  [ -d "$ESPEAK_DATA" ] || { echo "tts: espeak-ng data not found at $ESPEAK_DATA" >&2; exit 1; }
+else
+  [ -r "$MODEL" ] || { echo "tts: model not found: $MODEL" >&2; exit 1; }
+  [ -x "$PIPER" ] || { echo "tts: piper not found at $PIPER" >&2; exit 1; }
+fi
+
+# Write to a temp file next to the target and rename on success: a failure
+# half-way through synthesis must not leave a truncated WAV behind.
+outdir=$(dirname -- "$out")
+tmp="$outdir/.$(basename -- "$out").tts.$$"
+cleanup() { if [ -n "$tmp" ]; then rm -f "$tmp"; fi; }
+trap cleanup EXIT
+trap 'exit 130' INT TERM
+
+# `touch`, not `: >`: a redirection error on a POSIX special builtin makes the
+# shell exit 2 with its own message instead of reaching the check below.
+if ! touch "$tmp" 2>/dev/null; then
+  tmp=
+  echo "tts: cannot write to $outdir" >&2
+  exit 1
+fi
+
+# piper/espeak-ng log to stderr; stdout of tts stays empty so `tts ... | ...`
+# and `x=$(tts ...)` stay usable.
+if [ "$lang" = en ]; then
+  if ! LD_LIBRARY_PATH="$TTS_HOME/piper${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+       "$ESPEAK" --path "$ESPEAK_DATA" -v en -w "$tmp" "$text" 1>&2; then
+    echo "tts: espeak-ng failed" >&2
+    exit 1
+  fi
+else
+  if ! printf '%s\n' "$text" \
+       | "$PIPER" --model "$MODEL" --output_file "$tmp" \
+                  --espeak_data "$ESPEAK_DATA" --speaker "$voice" 1>&2; then
+    echo "tts: piper failed" >&2
+    exit 1
+  fi
+fi
+
+[ -s "$tmp" ] || { echo "tts: no audio produced" >&2; exit 1; }
+
+if ! mv -f "$tmp" "$out"; then
+  echo "tts: cannot move output into place: $out" >&2
+  exit 1
+fi
+tmp=

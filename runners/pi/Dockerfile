@@ -91,6 +91,42 @@ RUN set -eux; \
     rm -rf /tmp/gh.tgz /tmp/gh-extract; \
     /usr/local/bin/gh-real --version
 
+# ── TTS: piper + giọng tiếng Việt (HYP-167) ─────────────────
+# Prebuilt release tarball ⇒ không pip, không python runtime mới. Root-owned
+# ngoài $HOME như pi-bolt: uid 1000 chạy được nhưng không tự sửa được binary
+# hay model. Không tải gì lúc runtime — mọi thứ pin sha256 ở đây.
+ARG PIPER_VERSION=2023.11.14-2
+RUN set -eux; \
+    case "${TARGETARCH}" in \
+      amd64) PIPER_ARCH=x86_64;  PIPER_SHA256=a50cb45f355b7af1f6d758c1b360717877ba0a398cc8cbe6d2a7a3a26e225992 ;; \
+      arm64) PIPER_ARCH=aarch64; PIPER_SHA256=fea0fd2d87c54dbc7078d0f878289f404bd4d6eea6e7444a77835d1537ab88eb ;; \
+      *) echo "unsupported TARGETARCH: ${TARGETARCH}" >&2; exit 1 ;; \
+    esac; \
+    TTS_DIR=/usr/local/lib/pi-runner/tts; \
+    mkdir -p "$TTS_DIR"; \
+    curl -fsSL "https://github.com/rhasspy/piper/releases/download/${PIPER_VERSION}/piper_linux_${PIPER_ARCH}.tar.gz" -o /tmp/piper.tgz; \
+    echo "${PIPER_SHA256}  /tmp/piper.tgz" | sha256sum -c -; \
+    tar -xzf /tmp/piper.tgz -C "$TTS_DIR"; \
+    rm -f /tmp/piper.tgz; \
+    # espeak-ng đi kèm ở mode 0644: thiếu +x thì chỉ hỏng LÚC CHẠY (`--lang en`
+    # → Permission denied), build vẫn xanh nếu không sửa ở đây.
+    chmod 0755 "$TTS_DIR/piper/espeak-ng"; \
+    # Giọng mặc định: vi_VN-vivos-x_low (x_low = bản vi nhỏ nhất, 65 speaker).
+    VOICES=https://huggingface.co/rhasspy/piper-voices/resolve/main/vi/vi_VN/vivos/x_low; \
+    curl -fsSL -o "$TTS_DIR/vi_VN-vivos-x_low.onnx"      "${VOICES}/vi_VN-vivos-x_low.onnx"; \
+    curl -fsSL -o "$TTS_DIR/vi_VN-vivos-x_low.onnx.json" "${VOICES}/vi_VN-vivos-x_low.onnx.json"; \
+    echo "6ab13374eb0862021a545befe7727aef59e16117f1c075aa9e0362237ecc98ae  $TTS_DIR/vi_VN-vivos-x_low.onnx"      | sha256sum -c -; \
+    echo "9dc373d69b0e4f39d864cb8ac9fe42cee49817a0f02d831e57a9ce6e944e234a  $TTS_DIR/vi_VN-vivos-x_low.onnx.json" | sha256sum -c -; \
+    # Trần dung lượng model mặc định (ràng buộc của task HYP-167).
+    test "$(stat -c%s "$TTS_DIR/vi_VN-vivos-x_low.onnx")" -le 67108864; \
+    # Smoke build-time: image mà piper không load nổi model thì không được ship.
+    printf 'Xin chào\n' | "$TTS_DIR/piper/piper" \
+      --model "$TTS_DIR/vi_VN-vivos-x_low.onnx" \
+      --output_file /tmp/tts-smoke.wav \
+      --espeak_data "$TTS_DIR/piper/espeak-ng-data" >/dev/null 2>&1; \
+    head -c 4 /tmp/tts-smoke.wav | grep -q RIFF; \
+    rm -f /tmp/tts-smoke.wav
+
 # ── scripts ────────────────────────────────────────────────
 COPY --chmod=0755 entrypoint.sh            /usr/local/bin/entrypoint.sh
 COPY --chmod=0755 git-credential-multica   /usr/local/bin/git-credential-multica
@@ -102,6 +138,8 @@ COPY --chmod=0755 build-gate memory-brake  /usr/local/lib/pi-runner/
 COPY --chmod=0644 slot-record.sh           /usr/local/lib/pi-runner/
 COPY --chmod=0755 test-build-gate.sh gate-profile.sh /usr/local/lib/pi-runner/
 COPY --chmod=0755 verify-runner.sh         /usr/local/lib/pi-runner/verify-runner
+COPY --chmod=0755 tts                      /usr/local/bin/tts
+COPY --chmod=0755 tests/tts_test.sh        /usr/local/lib/pi-runner/tests/tts_test.sh
 # /etc/profile overwrites PATH in this image, which would drop the gate for
 # login shells (`bash -lc`). Re-prepend it there too.
 COPY --chmod=0644 gate-profile.sh          /etc/profile.d/zz-pi-runner-gate.sh
@@ -140,6 +178,12 @@ RUN set -eux; \
     env HOME=/tmp/gate-build-test /usr/local/lib/pi-runner/test-build-gate.sh; \
     rm -rf /tmp/gate-build-test; \
     test ! -e /home/agent/.pi-runner
+
+# ── TTS self-check inside the image ────────────────────────
+# Cùng kiểu với test-build-gate.sh: hợp đồng text → audio phải PASS ngay trong
+# image build ra, không chỉ trên máy dev. CI chạy lại script này trên image
+# như uid 1000 (job image-contract).
+RUN /usr/local/lib/pi-runner/tests/tts_test.sh
 
 USER agent
 

@@ -61,6 +61,13 @@ jobs:
         shell: bash
         run: bash runners/pi/tests/image_contract_test.sh pi-runner:contract
 
+      # Hợp đồng text → audio (HYP-167) trên image thật, chạy bằng uid 1000
+      # (USER agent) ⇒ chứng minh agent đọc được model root-owned trong
+      # /usr/local/lib/pi-runner/tts và ghi được file ra /tmp.
+      - name: TTS contract on the real image
+        shell: bash
+        run: docker run --rm --entrypoint sh pi-runner:contract /usr/local/lib/pi-runner/tests/tts_test.sh
+
   build:
     name: Build and push
     # Gate thật: cả hai contract chưa PASS thì không build/push image nào.
