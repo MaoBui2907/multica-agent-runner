@@ -155,20 +155,49 @@ CRDs and the ClusterRole/RBAC belong to the **operator**, not to this repo — d
 not copy them here, or an upgrade becomes a manual merge.
 
 ```bash
-# Helm (chart version == operator tag)
-helm repo add infisical https://infisical.github.io/infisical-helm-charts
+# Helm is the supported install route: the chart ships eight CRDs
+# (installCRDs: true by default), including the three v1beta1 kinds this
+# manifest uses, and pins the operator image.
+helm repo add infisical \
+  'https://dl.cloudsmith.io/public/infisical/helm-charts/helm/charts/'
 helm repo update
-helm install secrets-operator infisical/secrets-operator \
+helm upgrade --install infisical-secrets-operator infisical/secrets-operator \
   --namespace infisical --create-namespace \
-  --version v0.11.19
-
-# or plain manifests, same tag
-kubectl apply -f \
-  https://raw.githubusercontent.com/Infisical/infisical-k8-operator/v0.11.19/kubectl-install/install-secrets-operator.yaml
+  --version 0.11.19
 ```
 
-Image is `infisical/kubernetes-operator:v0.11.19`. Pin the version: the v1beta1
-CRD surface below is what the manifest and the test were written against.
+`--version 0.11.19` is the **chart** version and has no `v` (its `appVersion` is
+`v0.11.19`, i.e. the operator tag). `helm search repo infisical/secrets-operator
+--versions` confirms it: chart `0.11.19` → image
+`infisical/kubernetes-operator:v0.11.19`.
+
+Of the chart's eight CRDs, four are v1beta1 (`infisicalconnections`,
+`infisicalauths`, `infisicalstaticsecrets`, `infisicalstaticsecretpushes`) and
+four are still v1alpha1 — only the v1beta1 ones matter here.
+
+**Do not install from `kubectl-install/install-secrets-operator.yaml`.** At this
+tag that bundle only ships three CRDs, all `v1alpha1`
+(`infisicalsecrets`, `infisicaldynamicsecrets`, `infisicalpushsecrets`) — none of
+the three kinds this manifest needs — and it pins
+`image: infisical/kubernetes-operator:latest`, undoing the version pin. Applying
+the CRs from `infisical-runner-env.yaml` against it fails with
+`no matches for kind "InfisicalConnection"`.
+
+If your GitOps tool installs the operator itself and you only need the CRDs, the
+v1beta1 definitions are at `config/crd/bases/` in the operator repo:
+
+```bash
+BASE=https://raw.githubusercontent.com/Infisical/kubernetes-operator/infisical-k8-operator/v0.11.19/config/crd/bases
+kubectl apply -f "$BASE/secrets.infisical.com_infisicalconnections.yaml" \
+              -f "$BASE/secrets.infisical.com_infisicalauths.yaml" \
+              -f "$BASE/secrets.infisical.com_infisicalstaticsecrets.yaml"
+```
+
+Repo is `Infisical/kubernetes-operator` (not `infisical-k8-operator`, which is
+only the tag prefix). The chart's ClusterRole/ClusterRoleBinding and its
+`Role`/`RoleBinding` are installed by Helm — they belong to the operator, not to
+this repo. The ClusterRole is needed because the operator watches CRs in
+`multica` while living in `infisical`.
 
 ### Credentials cho operator (out-of-band, không vào git)
 
@@ -187,10 +216,23 @@ Then fill the placeholders in `infisical-runner-env.yaml` — `spec.address`,
 CRs. Confirm the operator actually wrote the Secret before blaming the mount:
 
 ```bash
+# CR reconciled? status.conditions says Synced/Ready, otherwise it names the error.
 kubectl -n multica get infisicalstaticsecret runner-env \
   -o jsonpath='{.status}{ "\n" }'
-kubectl -n multica get secret runner-env -o jsonpath='{.data}' | head -c 200; echo
+
+# Secret produced? Print KEY NAMES ONLY — never the values.
+kubectl -n multica get secret runner-env \
+  -o jsonpath='{.data.runner\.env}' | base64 -d | cut -d= -f1
+
+# Non-empty? Byte count only, still no values.
+kubectl -n multica get secret runner-env \
+  -o jsonpath='{.data.runner\.env}' | base64 -d | wc -c
 ```
+
+**Never `-o jsonpath='{.data}'`** on this Secret. `.data` is the base64 of every
+key, so printing it puts all the creds one `base64 -d` away from the terminal
+scrollback, the CI log, and any screenshot pasted into an issue. Same rule as the
+verification recipe below: names and lengths are safe, contents are not.
 
 ### Rotate
 
@@ -205,11 +247,13 @@ sourced once, at container start; a Secret update alone reaches no running
 process. Pick a quiet window, or accept losing in-flight tasks.
 
 No git change, no image rebuild, no new tag — that is the whole point of Mức 1.
-If you would rather not remember step 3, put the annotation
-`secrets.infisical.com/auto-reload: "true"` on the workload and the operator
-patches the pod template when the Secret's etag changes. Same blast radius: an
-auto-reload is still a rollout that kills running tasks, just without you
-typing the command.
+If you would rather not remember step 3, put
+`secrets.infisical.com/auto-reload: "true"` in the workload's own `metadata`
+(not the pod template — the reconciler reads `statefulSet.Annotations`, so a
+pod-template annotation does nothing) and the operator patches the pod template
+when the Secret's etag changes. It only fires for a workload that actually
+mounts the Secret. Same blast radius: an auto-reload is still a rollout that
+kills running tasks, just without you typing the command.
 
 ### Giới hạn — đừng đọc thành "agent không thấy secret"
 

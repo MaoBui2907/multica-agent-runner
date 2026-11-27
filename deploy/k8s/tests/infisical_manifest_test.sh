@@ -19,6 +19,7 @@ set -euo pipefail
 REPO_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)
 MANIFEST="$REPO_ROOT/deploy/k8s/infisical-runner-env.yaml"
 PI_MANIFEST="$REPO_ROOT/deploy/k8s/pi-runner.yaml"
+README="$REPO_ROOT/deploy/k8s/README.md"
 MUTATE=1
 KUBECONFORM_CHECK=1
 
@@ -165,6 +166,75 @@ has "target namespace multica"  '^\s*namespace:\s*multica\s*$'          "$MANIFE
 has "pi-runner.yaml mount runner-env"      'secretName:\s*runner-env\s*$'   "$PI_MANIFEST"
 has "pi-runner.yaml mountPath /run/secrets/env" 'mountPath:\s*/run/secrets/env\s*$' "$PI_MANIFEST"
 has "pi-runner.yaml defaultMode 0440"      'defaultMode:\s*0440\s*$'        "$PI_MANIFEST"
+
+# ── 7b. README §3d: cài đặt + không rò giá trị ─────────────────────────────
+# Test từng chỉ soát manifest, nên README sai (URL 404, lệnh dump `.data`) vẫn
+# xanh — đúng lỗ hổng CTO bắt được (L1/L2/L4). Chỉ soát lệnh trong fenced block:
+# phần văn xuôi có nhắc tên miền/pattern sai một cách hợp lệ ("đừng dùng X"),
+# nên soát cả file sẽ bắt chính câu cảnh báo.
+[ -f "$README" ] || { bad "không thấy ${README#"$REPO_ROOT"/}"; }
+if [ -f "$README" ]; then
+  readme_cmds=$(mktemp "${TMPDIR:-/tmp}/readme-cmds.XXXXXX")
+  trap 'rm -f "$readme_cmds"' EXIT
+  awk '/^[[:space:]]*```/ { infence = !infence; next } infence' "$README" > "$readme_cmds"
+
+  # L1: repo Helm cũ trả 404. URL đúng là Cloudsmith.
+  if grep -qF 'infisical.github.io/infisical-helm-charts' "$readme_cmds"; then
+    bad "README còn lệnh dùng repo Helm 404 (infisical.github.io/...)"
+  else
+    ok "README không dùng repo Helm 404"
+  fi
+  has "README trỏ repo Helm Cloudsmith" 'dl\.cloudsmith\.io/public/infisical/helm-charts' "$readme_cmds"
+
+  # L2: tên repo/tag cũ trả 404 (tag có prefix `infisical-k8-operator/`).
+  if grep -qE '/Infisical/infisical-k8-operator/' "$readme_cmds"; then
+    bad "README còn URL operator 404 (Infisical/infisical-k8-operator)"
+  else
+    ok "README không dùng URL operator 404"
+  fi
+  has "README dùng repo Infisical/kubernetes-operator" 'Infisical/kubernetes-operator' "$readme_cmds"
+
+  # Chart version không có tiền tố `v` (appVersion mới có). Pin sai ⇒ helm 404.
+  has   "README pin chart 0.11.19"            '--version\s+0\.11\.19\s*$'    "$readme_cmds"
+  lacks "README không pin chart 'v0.11.19'"    '--version\s+v0\.11\.19'       "$readme_cmds"
+
+  # L3: bundle kubectl-install chỉ có CRD v1alpha1 ⇒ CR của ta không apply được.
+  # `grep` chạy theo dòng nên `.*` là đúng; `[^\n]*` sẽ loại luôn ký tự 'n' và '\\'
+  # và bỏ sót đúng URL có "usercontent".
+  if grep -qE 'kubectl[[:space:]]+apply.*kubectl-install/install-secrets-operator' "$readme_cmds"; then
+    bad "README bảo apply kubectl-install bundle — bundle đó không có CRD v1beta1"
+  else
+    ok "README không bảo apply kubectl-install bundle"
+  fi
+
+  # L4: `.data` của Secret là base64 của MỌI key ⇒ in ra là rò toàn bộ giá trị.
+  # Chỉ chấp nhận `.data.<key>` đi kèm base64 -d và một bộ lọc (cut -d= -f1 / wc).
+  leak=0
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    # Cùng lỗi này ở dạng khác: in env của process / echo thẳng biến.
+    case "$line" in
+      *'env | grep'*|*'env|grep'*|*'printenv'*)
+        leak=1; printf 'FAIL  README có lệnh dump env (in cả giá trị): %s\n' "$line" >&2 ;;
+      *'echo $'*|*'echo "$'*)
+        leak=1; printf 'FAIL  README echo thẳng biến (= in giá trị): %s\n' "$line" >&2 ;;
+    esac
+    case "$line" in
+      *'.data'*)
+        case "$line" in
+          *'.data.'*'base64 -d'*'cut -d= -f1'*) ;;
+          *'.data.'*'base64 -d'*'wc -'*) ;;
+          *'.data.'*'wc -'*) ;;
+          *) leak=1; printf 'FAIL  README có lệnh đọc giá trị Secret mà không lọc (chỉ được in tên key hoặc độ dài): %s\n' "$line" >&2 ;;
+        esac ;;
+    esac
+  done < "$readme_cmds"
+  if [ "$leak" = "0" ]; then
+    ok "README không in giá trị secret (chỉ tên key / độ dài)"
+  else
+    bad "README có lệnh in giá trị secret (.data)"
+  fi
+fi
 
 # ── 8. kubeconform (tuỳ chọn, thiếu thì SKIP chứ không FAIL) ────────────────
 if [ "$KUBECONFORM_CHECK" = "1" ]; then
