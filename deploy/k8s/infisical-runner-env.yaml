@@ -1,0 +1,134 @@
+# REFERENCE ONLY — CI never applies this file.
+#
+# Infisical Kubernetes Operator (v0.11.19) → Secret `runner-env` → the mount HYP-108
+# already has in pi-runner.yaml (`/run/secrets/env`), which entrypoint.sh sources
+# before `daemon start`. Net effect: a variable added in Infisical reaches every
+# agent run on the pod after the next pod restart. Nothing in the image changes.
+#
+# Production is three pods `multica-agent-0/1/2` (deploy/k8s/README.md §6), not the
+# single-replica Deployment this repo also describes. Apply the Secret-consuming
+# mount and the restart to the live StatefulSet, or the sync lands in a Secret
+# nobody mounts.
+#
+# NO real values live here, only `<your-...>` placeholders. The credentials the
+# operator authenticates with (Secret `infisical-universal-auth`) are created
+# out-of-band — see deploy/k8s/README.md §3d.
+#
+# NEVER put a GitHub PAT or the Multica PAT in the synced folder: those keep the
+# file-token path /run/secrets/git/* so they rotate without a pod restart
+# (README §3, §3c). Keys starting with MULTICA_ are stripped by the template
+# below and must not come from Infisical either — the daemon rebuilds its own.
+apiVersion: secrets.infisical.com/v1beta1
+kind: InfisicalConnection
+metadata:
+  name: infisical
+  namespace: multica
+spec:
+  # Self-hosted instance of the user. Placeholder on purpose: pointing this at
+  # https://app.infisical.com would silently ship an agent's creds to US Cloud.
+  address: https://infisical.example.com
+---
+apiVersion: secrets.infisical.com/v1beta1
+kind: InfisicalAuth
+metadata:
+  name: infisical-universal
+  namespace: multica
+spec:
+  infisicalConnectionRef:
+    name: infisical
+    namespace: multica
+  method: universal
+  # Universal auth = a static client secret stored in a k8s Secret. Weaker than
+  # kubernetes auth (no short-lived token, nothing ties it to this pod) but it is
+  # the only method that works when Infisical cannot reach the cluster's API
+  # server. See the kubernetes-auth comment block at the end of this file.
+  universal:
+    clientIdRef:
+      name: infisical-universal-auth
+      namespace: multica
+      key: clientId
+    clientSecretRef:
+      name: infisical-universal-auth
+      namespace: multica
+      key: clientSecret
+---
+apiVersion: secrets.infisical.com/v1beta1
+kind: InfisicalStaticSecret
+metadata:
+  name: runner-env
+  namespace: multica
+spec:
+  infisicalAuthRef:
+    name: infisical-universal
+    namespace: multica
+  syncOptions:
+    # 60s is the drift bound: an edit in Infisical shows up in the Secret within
+    # a minute. The running pod still needs a restart to see it (§3d Rotate).
+    refreshInterval: 60s
+  sources:
+    - projectId: <your-project-id>
+      environmentSlug: <your-environment-slug>
+      secretPath: <your-folder-path>
+      recursive: false
+  targets:
+    - name: runner-env
+      namespace: multica
+      kind: Secret
+      # Owner: deleting this CR deletes the Secret. Use Orphan only if something
+      # else must outlive the CR that produced it.
+      creationPolicy: Owner
+      template:
+        engineVersion: v1
+        # Per-key map form: each entry becomes one key of the resulting Secret,
+        # its value a Go template run with context = map secretKey → {Value,
+        # SecretPath}. Exactly ONE key is rendered — `runner.env` — because that
+        # is the filename pi-runner.yaml mounts and entrypoint.sh sources.
+        data:
+          runner.env: |
+            {{- range $k, $v := . }}
+            {{- if not (hasPrefix "MULTICA_" $k) }}
+            {{ $k }}={{ $v.Value | replace "'" "'\\''" | squote }}
+            {{- end }}
+            {{- end }}
+# Why the MULTICA_ guard is code, not just documentation: the daemon strips every
+# MULTICA_* variable it inherits and rebuilds its own (task token, workspace id).
+# A MULTICA_* key arriving from Infisical therefore cannot win — but a key that
+# *collides* with one the daemon expects gets mangled silently. Keeping the guard
+# in the template means the file can never be the source of that class of bug.
+#
+# Why squote + the `'\''` escape: values with spaces, `$`, `#` or `'` must survive
+# being `source`d by bash. Multi-line values are NOT supported — they break the
+# file for every variable in it. Keep Infisical values single-line.
+#
+# NOT included on purpose: the Secret `infisical-universal-auth` itself. Create it
+# out-of-band so no credential can ever be committed here:
+#
+#   kubectl -n multica create secret generic infisical-universal-auth \
+#     --from-literal=clientId=<client-id> \
+#     --from-literal=clientSecret=<client-secret>
+#
+# ── Variant: method: kubernetes (kubernetes auth) ─────────────────────────────
+# Better than universal auth when Infisical can reach the cluster's API server,
+# because no static client secret is stored at all — the operator presents a
+# ServiceAccount token and Infisical token-reviews it. It is only a comment block
+# here because it cannot be applied without a real cluster and a real identity id.
+# Replace the `universal:` block above with:
+#
+#   method: kubernetes
+#   kubernetes:
+#     identityIdRef:
+#       name: infisical-kubernetes-auth
+#       namespace: multica
+#       key: identityId
+#     serviceAccountRef:
+#       name: infisical-operator-creds
+#       namespace: multica
+#
+# Requirements, all of which can veto this variant:
+#   - Infisical (the server, not the operator) must be able to reach the
+#     Kubernetes API server endpoint for token review, with a CA it trusts. An
+#     instance outside the cluster usually cannot, and universal auth is then the
+#     only option.
+#   - The ServiceAccount must exist and the identity in Infisical must trust it.
+#   - `identityIdRef` points at a Secret holding the machine identity id.
+# See deploy/k8s/README.md §3d ("Self-host") before switching.

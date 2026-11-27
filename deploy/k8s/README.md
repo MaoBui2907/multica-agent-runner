@@ -124,6 +124,163 @@ git credential helper and the `gh` wrapper read the **file**
 take the `GITHUB_TOKEN` branch only, with no token file to fall back on when you
 rotate. Keep the file pattern.
 
+## 3d. Infisical: sync the env file instead of writing it by hand
+
+§3c above describes the Secret. This section describes where its content can
+come from: the **Infisical Kubernetes Operator** keeps Secret `runner-env` in
+sync with a folder in Infisical. It is **Mức 1** of HYP-206.
+
+Manifest: `deploy/k8s/infisical-runner-env.yaml` (reference, CI never applies
+it). Static contract: `bash deploy/k8s/tests/infisical_manifest_test.sh`.
+
+### Luồng sync
+
+```
+Infisical (project/env/folder)
+  → Infisical Operator (in-cluster, watches the CRs)
+    → Secret multica/runner-env  key runner.env
+      → volume mount  /run/secrets/env   (pi-runner.yaml, HYP-108)
+        → entrypoint.sh sources it with set -a
+          → `multica daemon start` inherits it
+            → every agent run on that pod sees those variables
+```
+
+Nothing in the image or in `runners/pi/` changes. The operator only produces the
+Secret that §3c already mounts; if the mount is missing, sync succeeds and no
+agent sees anything.
+
+### Cài operator (pinned)
+
+CRDs and the ClusterRole/RBAC belong to the **operator**, not to this repo — do
+not copy them here, or an upgrade becomes a manual merge.
+
+```bash
+# Helm (chart version == operator tag)
+helm repo add infisical https://infisical.github.io/infisical-helm-charts
+helm repo update
+helm install secrets-operator infisical/secrets-operator \
+  --namespace infisical --create-namespace \
+  --version v0.11.19
+
+# or plain manifests, same tag
+kubectl apply -f \
+  https://raw.githubusercontent.com/Infisical/infisical-k8-operator/v0.11.19/kubectl-install/install-secrets-operator.yaml
+```
+
+Image is `infisical/kubernetes-operator:v0.11.19`. Pin the version: the v1beta1
+CRD surface below is what the manifest and the test were written against.
+
+### Credentials cho operator (out-of-band, không vào git)
+
+Universal auth keeps a static client secret in a k8s Secret. Create it yourself;
+the manifest only *references* it, and a test asserts the manifest never declares
+a Secret of its own:
+
+```bash
+kubectl -n multica create secret generic infisical-universal-auth \
+  --from-literal=clientId=<universal-auth-client-id> \
+  --from-literal=clientSecret=<universal-auth-client-secret>
+```
+
+Then fill the placeholders in `infisical-runner-env.yaml` — `spec.address`,
+`spec.sources[0].projectId`/`environmentSlug`/`secretPath` — and apply the three
+CRs. Confirm the operator actually wrote the Secret before blaming the mount:
+
+```bash
+kubectl -n multica get infisicalstaticsecret runner-env \
+  -o jsonpath='{.status}{ "\n" }'
+kubectl -n multica get secret runner-env -o jsonpath='{.data}' | head -c 200; echo
+```
+
+### Rotate
+
+1. Edit the value in Infisical.
+2. Wait up to `syncOptions.refreshInterval` (**60s** in the reference manifest)
+   for the operator to rewrite Secret `runner-env`.
+3. `kubectl -n multica rollout restart statefulset/multica-agent` (verify the
+   workload name per §6 — production is `multica-agent-0/1/2`).
+
+**Step 3 kills every task currently running on that pod.** The env file is
+sourced once, at container start; a Secret update alone reaches no running
+process. Pick a quiet window, or accept losing in-flight tasks.
+
+No git change, no image rebuild, no new tag — that is the whole point of Mức 1.
+If you would rather not remember step 3, put the annotation
+`secrets.infisical.com/auto-reload: "true"` on the workload and the operator
+patches the pod template when the Secret's etag changes. Same blast radius: an
+auto-reload is still a rollout that kills running tasks, just without you
+typing the command.
+
+### Giới hạn — đừng đọc thành "agent không thấy secret"
+
+- **Mọi agent trên pod đều đọc được** các biến này. Đó là toàn bộ mô hình bảo
+  mật của Mức 1: một pod = một tập creds = mọi run trên pod đó.
+- Agent chạy shell trong pod, nên secret nào **dùng được** thì **đọc được**.
+  Ba mức của HYP-206 khác nhau ở nguồn sự thật, thời gian sống, ai cấp/thu hồi —
+  **không** phải ở "ẩn với model". Không hứa điều ngược lại.
+- Muốn tách creds theo agent → `multica agent env set` (agent env append sau
+  container env nên thắng khi trùng tên), hoặc Mức 2 bên dưới.
+
+### Ràng buộc giá trị
+
+- **Một dòng mỗi giá trị.** Multi-line không hỗ trợ: nó làm hỏng file env cho
+  *mọi* biến trong file, và file được `source` dưới `set -e` nên container chết.
+- **`MULTICA_*` bị template loại** (`if not (hasPrefix "MULTICA_" $k)`). Đây là
+  guard trong code, không chỉ là lời khuyên: daemon strip `MULTICA_*` rồi dựng
+  lại token/workspace của chính nó, nên key từ nguồn ngoài sẽ làm mọi lệnh
+  `multica` trong run fail.
+- **PAT GitHub và Multica PAT không đi đường này.** Chúng giữ đường file
+  `/run/secrets/git/*` (§3, §3c) để rotate không cần restart pod.
+- **Không dùng `ConfigMap`** cho secret — target luôn `kind: Secret`, và test
+  assert không có `kind: ConfigMap` trong manifest.
+
+### Self-host
+
+- `spec.address` phải trỏ instance self-hosted của bạn (`https://infisical.example.com`
+  là placeholder). Trỏ nhầm về `https://app.infisical.com` là gửi creds của agent
+  lên US Cloud — test chặn đúng trường hợp này.
+- Cần **≥ v0.116.0** nếu bạn muốn mask / describe-only ở phía Infisical.
+- **kubernetes auth** (không lưu client secret tĩnh) chỉ dùng được khi Infisical
+  gọi được API server của cluster để token-review (CA + endpoint). Instance nằm
+  ngoài cluster thường không gọi được ⇒ dùng universal auth, kém hơn vì client
+  secret tĩnh nằm trong một k8s Secret. Block comment cuối
+  `infisical-runner-env.yaml` có sẵn biến thể `method: kubernetes` để copy.
+
+### Ba mức của HYP-206
+
+| Mức | Trạng thái | Cách làm | Điều kiện để đáng làm |
+| --- | --- | --- | --- |
+| **1** — sync vào Secret, mọi agent trên pod dùng chung | **đã làm** (§3d này) | Operator → Secret `runner-env` → mount → entrypoint `source` | — |
+| **2** — per-agent scope qua runtime profile + Infisical CLI | **chưa làm** | wrapper `infisical secrets-manager run --projectId <p> --env <e> --path <f> -- pi "$@"`, rồi `multica runtime profile create --command-name infisical-pi --protocol-family pi`; mỗi nhóm agent một machine identity scope hẹp | ≥2 agent cần creds **khác nhau**, hoặc cần revoke theo từng agent, hoặc cần TTL ngắn. Chi phí: bake Infisical CLI vào image (rebuild + tag + contract test) và `INFISICAL_DOMAIN` **bắt buộc** cho self-host, nếu không CLI đi US Cloud và fail khó hiểu |
+| **3** — agent không bao giờ thấy giá trị | **chưa làm** | creds dạng *account* (DB/SSH/Kubernetes/cloud) qua Infisical PAM gateway (máy chỉ thấy localhost proxy), hoặc dynamic secret TTL ngắn | Chỉ đúng cho creds dạng account hoặc dynamic secret. **Không** có cho API key tuỳ ý ⇒ đừng hứa |
+
+Mức 2 và 3 không phải "làm sau cho đẹp": chúng chỉ đáng khi điều kiện ở cột
+cuối đúng. Với 3 pod / 1 người dùng, Mức 1 là mức rẻ nhất giải quyết được nhu
+cầu thật (nguồn sự thật duy nhất, rotate không sửa git).
+
+### Chứng minh trên runner thật (không in giá trị)
+
+Chỉ in `ok`/`missing`. **Không** `echo $VAR`, **không** `env | grep` — log của
+pod và comment của issue là nơi secret hay rò nhất.
+
+```bash
+# 1. restart để nhận Secret mới (tên workload thật: §6)
+kubectl -n multica rollout restart statefulset/multica-agent
+kubectl -n multica rollout status  statefulset/multica-agent
+
+# 2. biến có mặt trong env của tiến trình trên pod hay không — chỉ in ok/missing
+kubectl -n multica exec multica-agent-0 -- sh -c \
+  'test -n "${MY_AGENT_API_KEY:-}" && echo ok || echo missing'
+```
+
+`ok` = operator + mount + entrypoint đều đúng. `missing` = chia ba: Secret chưa
+có key đó (`kubectl -n multica get secret runner-env`), mount thiếu (§6), hoặc
+pod chưa restart sau khi Secret đổi.
+
+Để chứng minh *rotate* chứ không chỉ *có mặt*: đổi giá trị trong Infisical, chờ
+> `refreshInterval`, `rollout restart` lại, rồi chạy lại lệnh trên. Không có
+bước đổi giá trị thì bạn mới chỉ chứng minh sync một lần.
+
 ## 4. Image pull Secret for private GHCR
 
 The GHCR package is private, so the kubelet needs credentials to pull it. This
@@ -439,6 +596,13 @@ bash runners/pi/tests/media_toolchain_test.sh <image> --expect-missing  # negati
 shellcheck runners/pi/entrypoint.sh runners/pi/tests/media_toolchain_test.sh
 actionlint .github/workflows/build-pi-runner.yml
 kubeconform -strict -summary deploy/k8s/pi-runner.yaml
+bash deploy/k8s/tests/infisical_manifest_test.sh   # manifests Infisical, thuần tĩnh + mutation check
+shellcheck deploy/k8s/tests/infisical_manifest_test.sh
+# CRD của operator không có trong default schema store — cần catalog:
+kubeconform -strict -summary \
+  -schema-location default \
+  -schema-location 'https://raw.githubusercontent.com/datreeio/CRDs-catalog/main/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json' \
+  deploy/k8s/infisical-runner-env.yaml
 bash runners/pi/test-build-gate.sh    # gate + brake behaviour, no cluster needed
 sh -n runners/pi/verify-runner.sh
 ```
@@ -451,8 +615,11 @@ image size, the `ffmpeg -version` line and the `dpkg-query` Installed-Size of th
 ffmpeg packages.
 
 The `entrypoint-contract` job in `build-pi-runner.yml` runs the same test on
-every push to `main`, on a `v*` tag, and on `workflow_dispatch` — a push to a
-feature branch does not start the workflow. The `build` job declares
+every push to `main`, on a `v*` tag, and on `workflow_dispatch`, and it also runs
+`deploy/k8s/tests/infisical_manifest_test.sh` — the `MULTICA_` guard is the only
+thing standing between an Infisical key and a broken task token on every run, so
+losing it must fail CI before an image is published. A push to a feature branch
+does not start the workflow. The `build` job declares
 `needs: entrypoint-contract`, so a change that silently re-introduces a
 required startup dependency fails CI before any image is built or pushed,
 release tags included.

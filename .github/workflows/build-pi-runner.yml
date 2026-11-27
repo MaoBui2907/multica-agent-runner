@@ -40,6 +40,13 @@ jobs:
         shell: bash
         run: bash runners/pi/tests/entrypoint_test.sh
 
+      # HYP-207: guard `MULTICA_` trong template Infisical là thứ duy nhất ngăn
+      # key từ Infisical phá task token của mọi run. Mất guard ⇒ fail ở đây ⇒
+      # `build` (needs: entrypoint-contract) không publish image.
+      - name: Infisical manifest contract — guard MULTICA_ + một key runner.env
+        shell: bash
+        run: bash deploy/k8s/tests/infisical_manifest_test.sh
+
   # Nghiệm thu AC3 của HYP-108 trên IMAGE THẬT: biến từ file mount (Secret
   # /run/secrets/env/runner.env) phải tới được env của process `daemon start`
   # trong container, uid 1000 đọc được file 0440, và MULTICA_SERVER_URL chỉ từ
