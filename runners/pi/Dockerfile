@@ -96,22 +96,26 @@ RUN set -eux; \
     rm -rf /tmp/gh.tgz /tmp/gh-extract; \
     /usr/local/bin/gh-real --version
 
-# ── TTS: python stack cho engine VI (HYP-167, spec v2) ─────
+# ── TTS: python stack cho 2 engine (HYP-167 VI, HYP-187 EN) ──
 # Một engine cho mỗi ngôn ngữ, không fallback; engine + model dir nằm trong
-# engines.conf (xem tts/tts). VI = VieNeu-TTS v3 Nano (Apache-2.0, ONNX/CPU,
-# torch-free). Model vendor lúc build + pin sha256 ⇒ runtime không tải gì.
+# engines.conf (xem tts/tts). VI = VieNeu-TTS v3 Nano (Apache-2.0; ONNX/CPU,
+# torch-free). EN = Supertonic 3 (code MIT + weights OpenRAIL-M; ONNX/CPU).
+# Model vendor lúc build + pin sha256 ⇒ runtime không tải gì.
 ARG VIENEU_VERSION=3.8.5
+ARG SUPERTONIC_VERSION=1.3.1
 # Không bao giờ chạm Hub lúc chạy: model đã nằm trong image.
 ENV HF_HUB_OFFLINE=1 HF_HUB_DISABLE_TELEMETRY=1
 COPY tts/requirements.txt /tmp/tts-requirements.txt
 RUN set -eux; \
-    # --no-deps cho vieneu: metadata của nó kéo gradio/librosa/pandas/PyMuPDF,
-    # đường infer v3nano không import gói nào trong số đó (requirements.txt ghi
-    # rõ cái nào thật sự cần).
-    pip3 install --no-cache-dir --break-system-packages --no-deps "vieneu==${VIENEU_VERSION}"; \
+    # --no-deps cho vieneu và supertonic: metadata của chúng kéo gradio/librosa/
+    # pandas (vieneu) và sounddevice/fastapi (supertonic extras), cả hai đường
+    # infer đều không import gói nào trong số đó (requirements.txt ghi rõ cái
+    # nào thật sự cần).
+    pip3 install --no-cache-dir --break-system-packages --no-deps \
+      "vieneu==${VIENEU_VERSION}" "supertonic==${SUPERTONIC_VERSION}"; \
     pip3 install --no-cache-dir --break-system-packages -r /tmp/tts-requirements.txt; \
     rm -f /tmp/tts-requirements.txt; \
-    python3 -c 'import vieneu, onnxruntime, soundfile, soxr, sea_g2p; print("tts: python deps ok")'
+    python3 -c 'import vieneu, supertonic, onnxruntime, soundfile, soxr, sea_g2p; print("tts: python deps ok")'
 
 # ── scripts ────────────────────────────────────────────────
 COPY --chmod=0755 entrypoint.sh            /usr/local/bin/entrypoint.sh
@@ -130,9 +134,14 @@ COPY --chmod=0644 gate-profile.sh          /etc/profile.d/zz-pi-runner-gate.sh
 # TTS CLI + self-check (engine của từng ngôn ngữ: xem engines.conf).
 COPY --chmod=0755 tts/tts                  /usr/local/bin/tts
 COPY --chmod=0755 tts/tts_vi.py            /usr/local/lib/pi-runner/tts/tts_vi.py
+COPY --chmod=0755 tts/tts_en.py            /usr/local/lib/pi-runner/tts/tts_en.py
 COPY --chmod=0755 tests/tts_test.sh        /usr/local/lib/pi-runner/tests/tts_test.sh
-# ── TTS: model VI vendor + pin sha256 + config ─────────────
+COPY --chmod=0755 tests/tts_image_evidence.sh /usr/local/lib/pi-runner/tests/tts_image_evidence.sh
+# Câu mẫu 20-30s của bằng chứng CI (cùng một nội dung voiceover demo, VI + EN).
+COPY tests/tts_samples/ /usr/local/lib/pi-runner/tests/tts_samples/
+# ── TTS: model weights vendor + pin sha256 + config ───────
 ARG VIENEU_REPO=pnnbao-ump/VieNeu-TTS-v3-Nano
+ARG SUPERTONIC_REPO=Supertone/supertonic-3
 RUN set -eux; \
     TTS_DIR=/usr/local/lib/pi-runner/tts; \
     MODEL_DIR="$TTS_DIR/models/vieneu-v3nano"; \
@@ -153,16 +162,52 @@ RUN set -eux; \
     # Voice table lấy từ chính wheel vieneu (nguồn duy nhất) để CLI validate
     # --voice bằng sh, không phải import engine.
     python3 -c "import json,pathlib,vieneu; a=pathlib.Path(vieneu.__file__).parent/'assets'/'voices_v3_nano.json'; d=json.loads(a.read_text(encoding='utf-8')); pathlib.Path('$TTS_DIR/voices/vi.txt').write_text('\\n'.join(d['presets'])+'\\n', encoding='utf-8'); print('tts: vi voices', len(d['presets']))"; \
-    # Config là chỗ duy nhất khai báo engine/model của từng ngôn ngữ. Chưa có
-    # dòng `en`: engine EN chưa được CTO khoá ⇒ `tts --lang en` exit 3.
+    # EN = Supertonic 3 (HYP-187): 4 graph ONNX + config + preset voices, ~381MB.
+    # Output 44.1kHz NATIVE của model (ae.sample_rate trong onnx/tts.json), không
+    # resample — README và tts_test.sh assert đúng 44100.
+    EN_MODEL_DIR="$TTS_DIR/models/supertonic3"; \
+    mkdir -p "$EN_MODEL_DIR/onnx" "$EN_MODEL_DIR/voice_styles"; \
+    for spec in \
+      "onnx/duration_predictor.onnx c3eb91414d5ff8a7a239b7fe9e34e7e2bf8a8140d8375ffb14718b1c639325db" \
+      "onnx/text_encoder.onnx c7befd5ea8c3119769e8a6c1486c4edc6a3bc8365c67621c881bbb774b9902ff" \
+      "onnx/vector_estimator.onnx 883ac868ea0275ef0e991524dc64f16b3c0376efd7c320af6b53f5b780d7c61c" \
+      "onnx/vocoder.onnx 085de76dd8e8d5836d6ca66826601f615939218f90e519f70ee8a36ed2a4c4ba" \
+      "onnx/tts.json 42078d3aef1cd43ab43021f3c54f47d2d75ceb4e75f627f118890128b06a0d09" \
+      "onnx/unicode_indexer.json 9bf7346e43883a81f8645c81224f786d43c5b57f3641f6e7671a7d6c493cb24f"; do \
+      set -- $spec; \
+      curl -fsSL -o "$EN_MODEL_DIR/$1" "https://huggingface.co/${SUPERTONIC_REPO}/resolve/main/$1"; \
+      echo "$2  $EN_MODEL_DIR/$1" | sha256sum -c -; \
+    done; \
+    # 10 preset voice (M1-M5, F1-F5): voice embedding cũng là weights ⇒ pin sha256.
+    for spec in \
+      "M1 e35604687f5d23694b8e91593a93eec0e4eca6c0b02bb8ed69139ab2ea6b0a5b" \
+      "M2 b76cbf62bac707c710cf0ae5aba5e31eea1a6339a9734bfae33ab98499534a50" \
+      "M3 ea1ac35ccb91b0d7ecad533a2fbd0eec10c91513d8951e3b25fbba99954e159b" \
+      "M4 ca8eefad4fcd989c9379032ff3e50738adc547eeb5e221b82593a6d7b3bac303" \
+      "M5 dd22b92740314321f8ae11c5e87f8dd60d060f15dd3a632b5adf77f471f77af2" \
+      "F1 bbdec6ee00231c2c742ad05483df5334cab3b52fda3ba38e6a07059c4563dbc2" \
+      "F2 7c722c6a72707b1a77f035d67f0d1351ba187738e06f7683e8c72b1df3477fc6" \
+      "F3 12f6ef2573baa2defa1128069cb59f203e3ab67c92af77b42df8a0e3a2f7c6ab" \
+      "F4 c2fa764c1225a76dfc3e2c73e8aa4f70d9ee48793860eb34c295fff01c2e032b" \
+      "F5 45966e73316415626cf41a7d1c6f3b4c70dbc1ba2bee5c1978ef0ce33244fc8d"; do \
+      set -- $spec; \
+      curl -fsSL -o "$EN_MODEL_DIR/voice_styles/$1.json" "https://huggingface.co/${SUPERTONIC_REPO}/resolve/main/voice_styles/$1.json"; \
+      echo "$2  $EN_MODEL_DIR/voice_styles/$1.json" | sha256sum -c -; \
+    done; \
+    ls "$EN_MODEL_DIR/voice_styles" | sed 's/\.json$//' > "$TTS_DIR/voices/en.txt"; \
+    # Config là chỗ duy nhất khai báo engine/model của từng ngôn ngữ.
     { \
       echo '# lang  engine        model-dir'; \
       echo "vi      vieneu-nano   $MODEL_DIR"; \
+      echo "en      supertonic3   $EN_MODEL_DIR"; \
     } > "$TTS_DIR/engines.conf"; \
     # Smoke build-time: import + tổng hợp thật, offline, trong chính image.
     printf 'Xin chào.\n' | python3 "$TTS_DIR/tts_vi.py" --model-dir "$MODEL_DIR" --out /tmp/tts-smoke.wav; \
     head -c 4 /tmp/tts-smoke.wav | grep -q RIFF; \
-    rm -f /tmp/tts-smoke.wav
+    printf 'Smoke test.\n' | python3 "$TTS_DIR/tts_en.py" --model-dir "$EN_MODEL_DIR" --out /tmp/tts-smoke-en.wav; \
+    head -c 4 /tmp/tts-smoke-en.wav | grep -q RIFF; \
+    rm -f /tmp/tts-smoke.wav /tmp/tts-smoke-en.wav; \
+    du -sh "$MODEL_DIR" "$EN_MODEL_DIR"
 
 
 

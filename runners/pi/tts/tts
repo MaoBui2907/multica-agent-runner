@@ -7,6 +7,7 @@
 #
 #   # lang  engine        model-dir
 #   vi      vieneu-nano   /usr/local/lib/pi-runner/tts/models/vieneu-v3nano
+#   en      supertonic3   /usr/local/lib/pi-runner/tts/models/supertonic3
 #
 # Exit: 0 ok · 1 empty text (no output file) · 2 bad arguments (missing -o,
 # missing/unknown --lang, unknown --voice) · 3 engine for that language
@@ -23,7 +24,7 @@ usage() {
 usage: tts --lang vi|en -o OUT.wav [--voice NAME] [TEXT ...]
 
   --lang L      language of the voice: vi or en, required (no implicit default)
-  -o, --out F   output WAV (24 kHz mono 16-bit), required
+  -o, --out F   output WAV (mono 16-bit; 24 kHz for vi, 44.1 kHz for en), required
       --voice N voice of that language's model; default per engine
   -h, --help    this help
 
@@ -125,27 +126,31 @@ if ! touch "$tmp" 2>/dev/null; then
   exit 1
 fi
 
+# One python driver per engine kind. They share the exact same contract
+# (--model-dir/--out/--voice, text on stdin, exit 0/1/2/3), so this mapping plus
+# the block below is the whole difference between engines.
 case "$engine" in
-  vieneu-nano)
-    [ -n "$model_dir" ] || { echo "tts: no model dir configured for --lang $lang" >&2; exit 3; }
-    [ -d "$model_dir" ] || { echo "tts: model dir for --lang $lang not found: $model_dir" >&2; exit 3; }
-    [ -x "$PY" ] || { echo "tts: python3 not found at $PY" >&2; exit 3; }
-    set -- "$TTS_HOME/tts_vi.py" --model-dir "$model_dir" --out "$tmp"
-    if [ -n "$voice" ]; then set -- "$@" --voice "$voice"; fi
-    rc=0
-    printf '%s\n' "$text" | "$PY" "$@" 1>&2 || rc=$?
-    if [ "$rc" -ne 0 ]; then
-      echo "tts: engine 'vieneu-nano' failed for --lang $lang (exit $rc)" >&2
-      # 2 = the engine rejected the voice name, anything else = engine unavailable.
-      [ "$rc" -eq 2 ] && exit 2
-      exit 3
-    fi
-    ;;
+  vieneu-nano) driver=tts_vi.py ;;
+  supertonic3) driver=tts_en.py ;;
   *)
     echo "tts: engine '$engine' (configured for --lang $lang) is not implemented in this image" >&2
     exit 3
     ;;
 esac
+
+[ -n "$model_dir" ] || { echo "tts: no model dir configured for --lang $lang" >&2; exit 3; }
+[ -d "$model_dir" ] || { echo "tts: model dir for --lang $lang not found: $model_dir" >&2; exit 3; }
+[ -x "$PY" ] || { echo "tts: python3 not found at $PY" >&2; exit 3; }
+set -- "$TTS_HOME/$driver" --model-dir "$model_dir" --out "$tmp"
+if [ -n "$voice" ]; then set -- "$@" --voice "$voice"; fi
+rc=0
+printf '%s\n' "$text" | "$PY" "$@" 1>&2 || rc=$?
+if [ "$rc" -ne 0 ]; then
+  echo "tts: engine '$engine' failed for --lang $lang (exit $rc)" >&2
+  # 2 = the engine rejected the voice name, anything else = engine unavailable.
+  [ "$rc" -eq 2 ] && exit 2
+  exit 3
+fi
 
 [ -s "$tmp" ] || { echo "tts: engine produced no audio" >&2; exit 3; }
 

@@ -76,22 +76,31 @@ jobs:
           docker pull "$BASE"
           bash runners/pi/tests/media_toolchain_test.sh "$BASE" --expect-missing
 
-      # Hợp đồng TTS (HYP-167, spec v2) trên image thật, chạy bằng uid 1000:
-      # VI phải ra WAV 24kHz; EN chưa có engine ⇒ exit 3, không fallback.
+      # Hợp đồng TTS (HYP-167 VI, HYP-187 EN) trên image thật, chạy bằng uid 1000:
+      # cả hai ngôn ngữ phải ra WAV đúng sample rate (24kHz vi / 44.1kHz en), và
+      # thiếu model của một ngôn ngữ thì exit 3 chứ không fallback sang engine kia.
       - name: TTS contract on the real image (uid 1000)
         shell: bash
         run: docker run --rm --entrypoint sh pi-runner:contract /usr/local/lib/pi-runner/tests/tts_test.sh
 
-      # Ngoại tuyến thật: container không có interface mạng nào. Model đã vendor
-      # lúc build nên lệnh vẫn phải sinh được WAV.
-      - name: TTS offline — no network namespace at all
+      # Bằng chứng 20–30s sinh TỪ IMAGE (lỗi 2 + 5 của gate QA trước): 2 WAV cùng
+      # một câu voiceover demo + wall/RTF/peak RSS, đo trong container, không mạng.
+      # Không có 2 file này thì gate QA được quyền FAIL dù mọi case CLI xanh.
+      - name: TTS evidence — 20–30s WAVs from the image, no network
         shell: bash
         run: |
-          docker run --rm --network none --entrypoint sh pi-runner:contract -c '
-            tts --lang vi -o /tmp/offline.wav "Kiểm tra ngoại tuyến hoàn toàn."
-            head -c 4 /tmp/offline.wav | grep -q RIFF
-            echo "offline TTS ok: $(wc -c < /tmp/offline.wav) bytes"
-          '
+          mkdir -p tts-evidence
+          chmod 777 tts-evidence
+          docker run --rm --network none --entrypoint sh -v "$PWD/tts-evidence:/out" \
+            pi-runner:contract /usr/local/lib/pi-runner/tests/tts_image_evidence.sh
+          ls -l tts-evidence
+
+      - name: Upload TTS evidence (WAV + metrics + model sizes)
+        uses: actions/upload-artifact@v4
+        with:
+          name: tts-evidence
+          path: tts-evidence
+          if-no-files-found: error
 
       # Dung lượng: đo, không đoán (HYP-165 D3). Số này là số thật của image
       # vừa build, và Installed-Size của đúng các package ffmpeg kéo theo.
@@ -104,7 +113,7 @@ jobs:
           docker run --rm --entrypoint sh pi-runner:contract -c \
             "dpkg-query -W -f='\${Installed-Size} \${Package}\n' ffmpeg 'libav*' 'libsw*' 'libpostproc*' | sort -k2"
           docker run --rm --entrypoint sh pi-runner:contract -c \
-            "du -sh /usr/local/lib/pi-runner/tts; du -sh /usr/lib/python3/dist-packages"
+            "du -sh /usr/local/lib/pi-runner/tts; du -sh /usr/local/lib/pi-runner/tts/models/*; du -sh /usr/lib/python3/dist-packages"
 
   build:
     name: Build and push
