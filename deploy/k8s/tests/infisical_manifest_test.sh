@@ -95,7 +95,7 @@ if [ "$data_key_count" = "1" ]; then
 else
   bad "template.data có $data_key_count key, cần đúng 1 (chỉ runner.env)"
 fi
-if printf '%s\n' "$data_keys" | grep -qE '^[[:space:]]*runner\.env:[[:space:]]*\|'; then
+if grep -qE '^[[:space:]]*runner\.env:[[:space:]]*\|' <<<"$data_keys"; then
   ok "key duy nhất là runner.env (block scalar) — khớp tên file pi-runner.yaml mount"
 else
   bad "key duy nhất không phải 'runner.env: |' (got: $(printf '%s' "$data_keys" | tr '\n' ' '))"
@@ -243,7 +243,7 @@ if [ "$KUBECONFORM_CHECK" = "1" ]; then
       -schema-location default \
       -schema-location 'https://raw.githubusercontent.com/datreeio/CRDs-catalog/main/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json' \
       "$MANIFEST" 2>&1) && kc_rc=0 || kc_rc=$?
-    if [ "$kc_rc" = "0" ] && printf '%s' "$kc_out" | grep -q 'Invalid: 0'; then
+    if [ "$kc_rc" = "0" ] && grep -q 'Invalid: 0' <<<"$kc_out"; then
       ok "kubeconform -strict: $(printf '%s' "$kc_out" | grep -oE 'Valid: [0-9]+, Invalid: [0-9]+.*')"
     else
       bad "kubeconform -strict thất bại (rc=$kc_rc): $(printf '%s' "$kc_out" | tail -3 | tr '\n' ' ')"

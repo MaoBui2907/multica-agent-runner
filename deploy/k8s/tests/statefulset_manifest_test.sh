@@ -68,13 +68,13 @@ doc() {
 
 # has_s <mô tả> <regex> <chuỗi>
 has_s() {
-  if printf '%s\n' "$3" | grep -qE -- "$2"; then ok "$1"
+  if grep -qE -- "$2" <<<"$3"; then ok "$1"
   else bad "$1 (không khớp /$2/)"; fi
 }
 # lacks_s <mô tả> <regex> <chuỗi>
 lacks_s() {
-  if printf '%s\n' "$3" | grep -qE -- "$2"; then
-    bad "$1 (khớp /$2/: $(printf '%s\n' "$3" | grep -nE -- "$2" | head -3 | tr '\n' ' '))"
+  if grep -qE -- "$2" <<<"$3"; then
+    bad "$1 (khớp /$2/: $(grep -nE -- "$2" <<<"$3" | head -3 | tr '\n' ' '))"
   else ok "$1"; fi
 }
 
@@ -126,8 +126,8 @@ lacks_s "không mount gì vào \$HOME/.pi/agent (kubelet sẽ tạo nó bằng r
 
 # Bất kỳ mountPath nào TRONG $HOME/.pi (trừ chính /home/agent/.pi) đều là cùng
 # một lỗi: kubelet phải tạo thư mục con bên trong volume bằng root.
-if printf '%s\n' "$STS" | grep -qE '^[[:space:]]*mountPath:[[:space:]]*/home/agent/\.pi/[^[:space:]]+[[:space:]]*$'; then
-  bad "có mountPath nằm TRONG \$HOME/.pi: $(printf '%s\n' "$STS" | grep -E '^[[:space:]]*mountPath:[[:space:]]*/home/agent/\.pi/' | tr '\n' ' ')"
+if grep -qE '^[[:space:]]*mountPath:[[:space:]]*/home/agent/\.pi/[^[:space:]]+[[:space:]]*$' <<<"$STS"; then
+  bad "có mountPath nằm TRONG \$HOME/.pi: $(grep -E '^[[:space:]]*mountPath:[[:space:]]*/home/agent/\.pi/' <<<"$STS" | tr '\n' ' ')"
 else
   ok "không có mountPath nào nằm trong \$HOME/.pi (chỉ có chính .pi, là subPath)"
 fi
@@ -143,7 +143,7 @@ pi_models_block=$(printf '%s\n' "$STS" | awk '
   inb && /^[[:space:]]*-[[:space:]]*name:/ { inb=0 }
   inb { print }
 ')
-if printf '%s\n' "$pi_models_block" | grep -qE '^[[:space:]]*readOnly:[[:space:]]*true[[:space:]]*$'; then
+if grep -qE '^[[:space:]]*readOnly:[[:space:]]*true[[:space:]]*$' <<<"$pi_models_block"; then
   ok "mount pi-models là readOnly"
 else
   bad "mount pi-models không readOnly (ConfigMap phải readOnly: nó là nguồn, không phải nơi ghi)"
@@ -199,24 +199,24 @@ if [ -f "$ENTRYPOINT" ]; then
   probe_code=$(printf '%s\n' "$probe_fn" | sed 's/#.*//')
   if [ -z "$probe_fn" ]; then
     bad "không tách được hàm require_writable_dir() trong $ENTRY_REL"
-  elif printf '%s\n' "$probe_code" | grep -qE '(^|[^[:alnum:]_])test[[:space:]]+-w'; then
+  elif grep -qE '(^|[^[:alnum:]_])test[[:space:]]+-w' <<<"$probe_code"; then
     bad "require_writable_dir dùng 'test -w' — không chứng minh ghi được (bỏ qua ACL/read-only mount)"
   else
     ok "require_writable_dir KHÔNG dùng 'test -w' (chỉ mkdir thật mới chứng minh được)"
   fi
-  if printf '%s\n' "$probe_code" | grep -qE 'mkdir[[:space:]]+"\$probe"'; then
+  if grep -qE 'mkdir[[:space:]]+"\$probe"' <<<"$probe_code"; then
     ok "require_writable_dir probe bằng mkdir thật trên \$probe"
   else
     bad "require_writable_dir không còn 'mkdir \"\$probe\"' — mất phép thử ghi thật"
   fi
   # Rác `.write-probe.<pid>` từ lần chạy trước bị kill: mkdir fail vì tên đã tồn
   # tại KHÔNG phải lỗi quyền ⇒ phải có nhánh thử tên khác, không được die ngay.
-  if printf '%s\n' "$probe_code" | grep -qE '\[ -d "\$probe" \]'; then
+  if grep -qE '\[ -d "\$probe" \]' <<<"$probe_code"; then
     ok "require_writable_dir phân biệt rác .write-probe (tên đã tồn tại) với lỗi quyền"
   else
     bad "require_writable_dir die ngay khi mkdir \"\$probe\" fail — FATAL oan nếu còn rác cùng PID"
   fi
-  if printf '%s\n' "$probe_code" | grep -qE 'rmdir "\$probe"'; then
+  if grep -qE 'rmdir "\$probe"' <<<"$probe_code"; then
     ok "require_writable_dir dọn rác .write-probe (rmdir) thay vì bỏ mặc nó tích lại"
   else
     bad "require_writable_dir không dọn rác .write-probe — mỗi lần restart lại thêm một thư mục"
@@ -290,7 +290,7 @@ fi
 if [ "$KUBECONFORM_CHECK" = "1" ]; then
   if command -v kubeconform >/dev/null 2>&1; then
     kc_out=$(kubeconform -strict -summary "$MANIFEST" 2>&1) && kc_rc=0 || kc_rc=$?
-    if [ "$kc_rc" = "0" ] && printf '%s' "$kc_out" | grep -q 'Invalid: 0'; then
+    if [ "$kc_rc" = "0" ] && grep -q 'Invalid: 0' <<<"$kc_out"; then
       ok "kubeconform -strict: $(printf '%s' "$kc_out" | grep -oE 'Valid: [0-9]+, Invalid: [0-9]+.*')"
     else
       bad "kubeconform -strict thất bại (rc=$kc_rc): $(printf '%s' "$kc_out" | tail -3 | tr '\n' ' ')"
