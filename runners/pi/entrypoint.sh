@@ -43,6 +43,13 @@ fi
 PAT_FILE=/run/secrets/git/multica-pat
 GH_TOKEN_FILE=/run/secrets/git/github-token
 WS_ROOT="${MULTICA_WORKSPACES_ROOT:-/home/agent/workspaces}"
+# HYP-320: nguồn của models.json/settings.json (ConfigMap `pi-models`). Đường dẫn
+# TRUNG TÍNH: nó phải nằm ngoài $HOME để kubelet không bao giờ phải tạo
+# $HOME/.pi/agent bằng root chỉ để đặt file mount.
+PI_MODELS_DIR="${PI_MODELS_DIR:-/run/pi-models}"
+# Trust store + proper-lockfile của pi nằm ở đây; lockfile là một THƯ MỤC
+# (trust.json.lock) được tạo bằng mkdir ngay trong thư mục này.
+PI_AGENT_DIR="$HOME/.pi/agent"
 
 # ── 0. Tiền kiểm ────────────────────────────────────────────
 log "multica=$(multica version 2>/dev/null || echo unknown)"
@@ -63,7 +70,124 @@ command -v pi-bolt >/dev/null || { diag; die "pi-bolt not on PATH"; }
 command -v git     >/dev/null || die "git not on PATH"
 command -v multica >/dev/null || die "multica CLI not on PATH"
 
-mkdir -p "$HOME/.multica" "$HOME/.pi" "$WS_ROOT"
+# ── 0b. Thư mục ghi được, do uid hiện tại sở hữu (HYP-320) ──
+# Ba thư mục dưới $HOME đều là subPath của PVC trong production, và subPath có
+# đúng một cái bẫy: kubelet tạo thư mục subPath còn thiếu bằng root:root 0755,
+# còn `fsGroup` chỉ chown volume ROOT — nó không đi vào trong subPath. Khi đó mọi
+# thứ chạy bằng uid 1000 đều chết với một lỗi khó hiểu ở tầng trên:
+#
+#   $HOME/.pi/agent      ⇒ pi: EACCES mkdir 'trust.json.lock'   (sự cố HYP-319)
+#   $HOME/.multica       ⇒ `multica login` không ghi được credential
+#   $HOME/workspaces     ⇒ agent không tạo được workspace của task
+#
+# `mkdir -p` KHÔNG phát hiện trường hợp này: nó exit 0 khi thư mục đã tồn tại dù
+# không ghi được. Vì vậy mỗi thư mục được kiểm bằng một mkdir thật rồi xoá —
+# không dùng `test -w`, thứ chỉ tin mode bits và bỏ qua read-only mount/ACL/quyền
+# suy ra từ group.
+pi_owner_mode() { # <path> → "owner=x mode=y"
+  local p=$1 o m
+  if command -v stat >/dev/null 2>&1; then
+    o=$(stat -c '%U' "$p" 2>/dev/null || echo '?')
+    m=$(stat -c '%a' "$p" 2>/dev/null || echo '?')
+  else
+    o=$(ls -ld "$p" 2>/dev/null | awk '{print $3}' || true)
+    m=$(ls -ld "$p" 2>/dev/null | awk '{print $1}' || true)
+  fi
+  printf 'owner=%s mode=%s' "${o:-?}" "${m:-?}"
+}
+
+writable_diag() { # <path> — in đủ để xử lý mà không cần round-trip
+  local d=$1 parent
+  parent=$(dirname "$d")
+  log "  id=$(id 2>/dev/null || echo unknown)"
+  log "  ls -ld $d: $(ls -ld "$d" 2>/dev/null || echo MISSING)"
+  log "  ls -ld $parent: $(ls -ld "$parent" 2>/dev/null || echo MISSING)"
+  log "  $d → $(pi_owner_mode "$d"), $parent → $(pi_owner_mode "$parent")"
+  if command -v findmnt >/dev/null 2>&1; then
+    # Chỉ SOURCE/TARGET/FSTYPE: options của một overlay/Longhorn mount dài hàng
+    # nghìn ký tự và không giúp xác định "thư mục này nằm trên volume nào".
+    log "  mount($d) = $(findmnt -no SOURCE,TARGET,FSTYPE -T "$d" 2>/dev/null || echo 'not a separate mount')"
+  elif grep -qF " $d " /proc/mounts 2>/dev/null; then
+    log "  mount($d) = $(grep -F " $d " /proc/mounts | awk '{print $1, $2, $3}' | head -1)"
+  else
+    log "  mount($d) = không có trong /proc/mounts (không phải mount riêng)"
+  fi
+  log "  cách xử lý: deploy/k8s/README.md → §11 (EACCES ... trust.json.lock)"
+}
+
+# require_writable_dir <path> <vì-sao-cần-ghi>
+require_writable_dir() {
+  local d=$1 why=$2 probe attempt
+  if ! mkdir -p "$d" 2>/dev/null; then
+    writable_diag "$d"
+    die "$d không tạo được bởi uid $(id -u) ($(pi_owner_mode "$(dirname "$d")")) — $why; sửa owner/mode của subPath trên volume (một lần) rồi restart pod, xem deploy/k8s/README.md §11"
+  fi
+  # Probe = mkdir THẬT (không `test -w`). Tên có PID vì hai container không được
+  # giẫm lên nhau — nhưng PID bị TÁI SỬ DỤNG: entrypoint là con của tini và một
+  # lần start bị kill giữa mkdir và rmdir để lại đúng tên đó. `mkdir` fail vì tên
+  # đã tồn tại KHÔNG phải lỗi quyền ⇒ phải dọn/thử tên khác, nếu không preflight
+  # sẽ FATAL oan trên thư mục hoàn toàn ghi được (và đẩy user đi chown vô ích).
+  probe="$d/.write-probe.$$"
+  attempt=0
+  while ! mkdir "$probe" 2>/dev/null; do
+    if [ -d "$probe" ]; then
+      # mkdir của mình chỉ tạo thư mục RỖNG, nên `rmdir` thành công là rác của
+      # lần chạy trước (không phải dữ liệu ai đó đang dùng) ⇒ dọn rồi thử lại
+      # chính tên đó, thay vì bỏ mặc rác tích thêm mỗi lần container restart.
+      if rmdir "$probe" 2>/dev/null; then
+        log "WARN: $probe đã tồn tại (rác của lần chạy trước bị kill) — đã dọn, thử lại"
+      else
+        log "WARN: $probe đã tồn tại và không dọn được — thử tên khác"
+        probe="$d/.write-probe.$$.$RANDOM"
+      fi
+    else
+      writable_diag "$d"
+      die "$d không ghi được bởi uid $(id -u) ($(pi_owner_mode "$d")) — $why; sửa owner/mode của thư mục này (một lần, xem deploy/k8s/README.md §11) rồi restart pod"
+    fi
+    attempt=$((attempt + 1))
+    if [ "$attempt" -ge 5 ]; then
+      writable_diag "$d"
+      die "$d không tạo được thư mục thử sau 5 lần (còn rác .write-probe?) — $why; dọn rác rồi restart pod, xem deploy/k8s/README.md §11"
+    fi
+  done
+  rmdir "$probe" 2>/dev/null || log "WARN: không xoá được $probe (bỏ qua)"
+  log "dir_writable    = $d ($(pi_owner_mode "$d"))"
+}
+
+# $HOME/.pi/agent: pi lấy trust lock bằng cách mkdir `trust.json.lock` BÊN TRONG
+# thư mục này, nên đây là thư mục đã gây ra sự cố HYP-319 và là thư mục quan
+# trọng nhất phải do uid 1000 sở hữu.
+require_writable_dir "$PI_AGENT_DIR" "pi cần mkdir trust.json.lock trong thư mục này"
+require_writable_dir "$HOME/.multica" "daemon ghi credential/cache vào thư mục này"
+require_writable_dir "$WS_ROOT" "agent tạo workspace của task trong thư mục này"
+
+# ── 0c. models.json/settings.json từ ConfigMap, copy bằng uid hiện tại (HYP-320) ──
+# Trước HYP-320 ConfigMap `pi-models` được mount THẲNG vào $HOME/.pi/agent. Khi
+# thư mục đó chưa có trên volume, kubelet phải tạo nó bằng root:root 0755 để đặt
+# file mount ⇒ uid 1000 mất quyền ghi ⇒ đúng EACCES của HYP-319 (biến thể A).
+# Nay manifest mount ConfigMap ở $PI_MODELS_DIR (mặc định /run/pi-models,
+# readOnly) và entrypoint tự copy vào $HOME/.pi/agent: thư mục cha luôn do uid
+# 1000 tạo, kubelet không bao giờ phải tạo nó.
+# Thiếu $PI_MODELS_DIR ⇒ WARN rồi đi tiếp: contract "chỉ cần MULTICA_SERVER_URL +
+# PAT để start" giữ nguyên, ConfigMap pi-models là tuỳ chọn.
+if [ -d "$PI_MODELS_DIR" ]; then
+  pi_models_installed=0
+  for pi_model_file in models.json settings.json; do
+    pi_model_src="$PI_MODELS_DIR/$pi_model_file"
+    [ -f "$pi_model_src" ] || continue
+    if cp -f "$pi_model_src" "$PI_AGENT_DIR/$pi_model_file" 2>/dev/null; then
+      # ConfigMap là 0444/0440; bản copy trong $HOME thuộc uid hiện tại nên pi có
+      # thể sửa (ConfigMap mount readOnly thì không).
+      chmod u+w "$PI_AGENT_DIR/$pi_model_file" 2>/dev/null || true
+      pi_models_installed=$((pi_models_installed + 1))
+    else
+      log "WARN: không copy được $pi_model_src → $PI_AGENT_DIR/$pi_model_file (pi sẽ dùng model config sẵn trong image)"
+    fi
+  done
+  log "pi_models       = $PI_MODELS_DIR ($pi_models_installed file(s) → $PI_AGENT_DIR)"
+else
+  log "WARN: pi_models $PI_MODELS_DIR không có — dùng model config sẵn trong image"
+fi
 
 # ── 1. Multica login (idempotent: re-login cùng PAT là vô hại) ──
 if [ -r "$PAT_FILE" ]; then
