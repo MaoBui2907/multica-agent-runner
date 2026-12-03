@@ -117,16 +117,39 @@ writable_diag() { # <path> — in đủ để xử lý mà không cần round-tr
 
 # require_writable_dir <path> <vì-sao-cần-ghi>
 require_writable_dir() {
-  local d=$1 why=$2 probe
-  probe="$d/.write-probe.$$"   # có PID: hai container không giẫm lên nhau
+  local d=$1 why=$2 probe attempt
   if ! mkdir -p "$d" 2>/dev/null; then
     writable_diag "$d"
     die "$d không tạo được bởi uid $(id -u) ($(pi_owner_mode "$(dirname "$d")")) — $why; sửa owner/mode của subPath trên volume (một lần) rồi restart pod, xem deploy/k8s/README.md §11"
   fi
-  if ! mkdir "$probe" 2>/dev/null; then
-    writable_diag "$d"
-    die "$d không ghi được bởi uid $(id -u) ($(pi_owner_mode "$d")) — $why; sửa owner/mode của thư mục này (một lần, xem deploy/k8s/README.md §11) rồi restart pod"
-  fi
+  # Probe = mkdir THẬT (không `test -w`). Tên có PID vì hai container không được
+  # giẫm lên nhau — nhưng PID bị TÁI SỬ DỤNG: entrypoint là con của tini và một
+  # lần start bị kill giữa mkdir và rmdir để lại đúng tên đó. `mkdir` fail vì tên
+  # đã tồn tại KHÔNG phải lỗi quyền ⇒ phải dọn/thử tên khác, nếu không preflight
+  # sẽ FATAL oan trên thư mục hoàn toàn ghi được (và đẩy user đi chown vô ích).
+  probe="$d/.write-probe.$$"
+  attempt=0
+  while ! mkdir "$probe" 2>/dev/null; do
+    if [ -d "$probe" ]; then
+      # mkdir của mình chỉ tạo thư mục RỖNG, nên `rmdir` thành công là rác của
+      # lần chạy trước (không phải dữ liệu ai đó đang dùng) ⇒ dọn rồi thử lại
+      # chính tên đó, thay vì bỏ mặc rác tích thêm mỗi lần container restart.
+      if rmdir "$probe" 2>/dev/null; then
+        log "WARN: $probe đã tồn tại (rác của lần chạy trước bị kill) — đã dọn, thử lại"
+      else
+        log "WARN: $probe đã tồn tại và không dọn được — thử tên khác"
+        probe="$d/.write-probe.$$.$RANDOM"
+      fi
+    else
+      writable_diag "$d"
+      die "$d không ghi được bởi uid $(id -u) ($(pi_owner_mode "$d")) — $why; sửa owner/mode của thư mục này (một lần, xem deploy/k8s/README.md §11) rồi restart pod"
+    fi
+    attempt=$((attempt + 1))
+    if [ "$attempt" -ge 5 ]; then
+      writable_diag "$d"
+      die "$d không tạo được thư mục thử sau 5 lần (còn rác .write-probe?) — $why; dọn rác rồi restart pod, xem deploy/k8s/README.md §11"
+    fi
+  done
   rmdir "$probe" 2>/dev/null || log "WARN: không xoá được $probe (bỏ qua)"
   log "dir_writable    = $d ($(pi_owner_mode "$d"))"
 }

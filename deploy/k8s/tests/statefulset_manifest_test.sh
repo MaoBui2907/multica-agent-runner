@@ -188,6 +188,39 @@ if [ -f "$ENTRYPOINT" ]; then
   else
     bad "entrypoint thiếu write-probe (mkdir thử) cho các thư mục dưới \$HOME"
   fi
+  # Vì sao phải assert TĨNH: case động (entrypoint_test case10/12b) dùng thư mục
+  # 0555 thuộc chính user chạy test, nên `test -w` cũng trả false — đổi
+  # `mkdir "$probe"` thành `test -w "$d"` vẫn PASS hết case động. Chỉ có phép
+  # thử tĩnh dưới đây giết được mutation đó (đề bài §3 cấm `test -w` vì nó chỉ
+  # tin mode bits, bỏ qua read-only mount/ACL/quyền suy ra từ group).
+  probe_fn=$(awk '/^require_writable_dir\(\)/,/^}/' "$ENTRYPOINT")
+  # Bỏ comment trước khi so khớp: comment của hàm có nhắc `test -w` để giải thích
+  # vì sao KHÔNG dùng nó — lấy nguyên văn sẽ tự tố cáo chính nó.
+  probe_code=$(printf '%s\n' "$probe_fn" | sed 's/#.*//')
+  if [ -z "$probe_fn" ]; then
+    bad "không tách được hàm require_writable_dir() trong $ENTRY_REL"
+  elif printf '%s\n' "$probe_code" | grep -qE '(^|[^[:alnum:]_])test[[:space:]]+-w'; then
+    bad "require_writable_dir dùng 'test -w' — không chứng minh ghi được (bỏ qua ACL/read-only mount)"
+  else
+    ok "require_writable_dir KHÔNG dùng 'test -w' (chỉ mkdir thật mới chứng minh được)"
+  fi
+  if printf '%s\n' "$probe_code" | grep -qE 'mkdir[[:space:]]+"\$probe"'; then
+    ok "require_writable_dir probe bằng mkdir thật trên \$probe"
+  else
+    bad "require_writable_dir không còn 'mkdir \"\$probe\"' — mất phép thử ghi thật"
+  fi
+  # Rác `.write-probe.<pid>` từ lần chạy trước bị kill: mkdir fail vì tên đã tồn
+  # tại KHÔNG phải lỗi quyền ⇒ phải có nhánh thử tên khác, không được die ngay.
+  if printf '%s\n' "$probe_code" | grep -qE '\[ -d "\$probe" \]'; then
+    ok "require_writable_dir phân biệt rác .write-probe (tên đã tồn tại) với lỗi quyền"
+  else
+    bad "require_writable_dir die ngay khi mkdir \"\$probe\" fail — FATAL oan nếu còn rác cùng PID"
+  fi
+  if printf '%s\n' "$probe_code" | grep -qE 'rmdir "\$probe"'; then
+    ok "require_writable_dir dọn rác .write-probe (rmdir) thay vì bỏ mặc nó tích lại"
+  else
+    bad "require_writable_dir không dọn rác .write-probe — mỗi lần restart lại thêm một thư mục"
+  fi
   if grep -qE 'không ghi được bởi uid' "$ENTRYPOINT" && grep -qE 'owner=' "$ENTRYPOINT"; then
     ok "entrypoint fail-fast nêu path + uid + owner/mode"
   else
@@ -234,6 +267,20 @@ if [ -f "$README" ]; then
     bad "$README_REL có lệnh echo biến hoặc in .data của Secret"
   else
     ok "$README_REL không echo biến, không in .data của Secret"
+  fi
+  # Runbook "fix the pod once" phải chạy được ở CẢ HAI biến thể (HYP-321/B1).
+  # `mkdir -p $HOME/.pi/agent` exit 0 trên thư mục đã tồn tại nhưng không ghi được
+  # ⇒ đó là ngõ cụt đã bị bắt: không được có nó như một BƯỚC SỬA trong fenced block.
+  if grep -qE 'mkdir[[:space:]]+-p[[:space:]]+"?\$HOME/\.pi/agent' "$readme_cmds"; then
+    bad "$README_REL: fenced block còn 'mkdir -p \$HOME/.pi/agent' — no-op trên thư mục không ghi được (ngõ cụt biến thể A)"
+  else
+    ok "$README_REL: không dùng 'mkdir -p \$HOME/.pi/agent' như bước sửa (no-op trên thư mục không ghi được)"
+  fi
+  # Bước kiểm lại phải là mkdir THẬT (cùng phép thử với entrypoint), không `test -w`.
+  if grep -qE 'write-check|mkdir[[:space:]]+"?\$p"' "$readme_cmds"; then
+    ok "$README_REL: có bước kiểm lại ghi được bằng mkdir thật trước khi coi là xong"
+  else
+    bad "$README_REL: thiếu bước kiểm lại ghi được (mkdir thật) sau khi sửa quyền"
   fi
 else
   bad "không thấy ${README#"$REPO_ROOT"/}"
@@ -298,6 +345,26 @@ if [ "$MUTATE" = "1" ]; then
   broken="$tmp/missing-subpath.yaml"
   sed '/subPath: workspaces/d' "$MANIFEST" > "$broken"
   run_mutation "bỏ subPath workspaces" "$broken"
+
+  # (e)-(f) Mutation trên LOGIC PROBE của entrypoint. Không có hai phép thử này
+  # thì `mkdir "$probe"` có thể bị đổi thành `test -w "$d"` (hoặc mất nhánh xử lý
+  # rác .write-probe) mà toàn bộ case động vẫn xanh — đúng N1 của HYP-321.
+  run_entrypoint_mutation() { # run_entrypoint_mutation <mô tả> <biểu-thức-sed>
+    local desc=$1 expr=$2 ep="$tmp/entrypoint.$((++mutation_idx)).sh"
+    sed -E "$expr" "$ENTRYPOINT" > "$ep"
+    if cmp -s "$ENTRYPOINT" "$ep"; then
+      bad "entrypoint mutation '$desc': không sửa được bản copy (pattern không khớp) — phép thử không chứng minh gì"
+    elif ENTRYPOINT="$ep" bash "${BASH_SOURCE[0]}" --manifest "$MANIFEST" --no-kubeconform >/dev/null 2>&1; then
+      bad "entrypoint mutation '$desc': bản copy đã hỏng mà test vẫn PASS — assertion xanh-giả"
+    else
+      ok "entrypoint mutation '$desc' ⇒ FAIL, khôi phục ⇒ PASS"
+    fi
+  }
+  mutation_idx=0
+  run_entrypoint_mutation "probe mkdir thật → test -w (đề bài §3 cấm)" \
+    's/while ! mkdir "\$probe" 2>\/dev\/null; do/while ! test -w "$d"; do/'
+  run_entrypoint_mutation "bỏ nhánh xử lý rác .write-probe cùng PID" \
+    's/if \[ -d "\$probe" \]; then/if false; then/'
 fi
 
 echo

@@ -784,18 +784,38 @@ loses write even when the uid matches.
 
 ### Fix the pod once (you run this — it is not in the manifest)
 
-Cheapest case first. If `.pi` is writable by uid 1000 and only the `agent`
-subdirectory is missing or root-owned:
+**`mkdir -p $HOME/.pi/agent` does nothing here — do not use it.** If `.pi/agent`
+already exists as `root:root 0755`, `mkdir -p` exits `0` and fixes nothing (the
+entrypoint says the same in `runners/pi/entrypoint.sh`); the container then dies
+again on the next start. That no-op was the original dead end in this runbook.
 
-```bash
-kubectl -n multica exec multica-agent-<n> -- sh -c 'mkdir -p $HOME/.pi/agent'
-kubectl -n multica delete pod multica-agent-<n>   # let the container pick it up
-```
+Work out which variant you have from the `ls` table above, then pick the branch
+**below that matches your output**. The branch condition is about `.pi/agent`
+being writable, **not** about who owns `.pi`:
 
-If `.pi` **itself** is root-owned, the fix has to happen on the volume, not in a
-running container. Mount that ordinal's PVC in a one-off root pod and `chown`
-only the subPath — never `chmod 777`, never a root initContainer in the
-StatefulSet (§11 below explains why that is rejected):
+- **(A) `.pi` is writable (e.g. `root:agent 2775`) but `.pi/agent` is not.**
+  kubelet created `.pi/agent` to host the ConfigMap file mount. `rmdir` works
+  **only if the directory is empty**; on a real failing pod it holds the
+  `pi-models` mounts, so `rmdir` fails with `Directory not empty`. Check first:
+
+  ```bash
+  kubectl -n multica exec multica-agent-<n> -- sh -c \
+    'ls -A $HOME/.pi/agent; rmdir $HOME/.pi/agent && echo REMOVED || echo NOT-EMPTY'
+  ```
+
+  `REMOVED` ⇒ the directory was empty; delete the pod and the **new** image will
+  recreate it as uid 1000 (variant A is gone). This shortcut only works once the
+  image from this repo is deployed — the old image still mounts `pi-models` into
+  `.pi/agent`, so kubelet would recreate it as root again. `NOT-EMPTY` ⇒ you
+  **must** use the one-off root job below: it is the only path that works for
+  both variants.
+
+- **(B) `.pi` itself is not writable (e.g. `root:root 0755`).** Nothing can be
+  fixed from inside the running container; go straight to the one-off root job.
+
+**One-off root job — the path that works for both variants.** It runs as root
+once, on the volume, and is *not* part of the manifest (a root initContainer is
+rejected, see §11 below). Never `chmod 777`:
 
 ```bash
 # 1. read the claim name for the ordinal (pattern: <claimTemplate>-multica-agent-<n>)
@@ -809,6 +829,20 @@ kubectl -n multica run pvc-owner-fix --rm -it --restart=Never \
     "volumeMounts":[{"name":"data","mountPath":"/mnt"}],"securityContext":{"runAsUser":0}}],
     "volumes":[{"name":"data","persistentVolumeClaim":{"claimName":"<claim-of-step-1>"}}]}}'
 ```
+
+**Verify before you call it fixed — use the same probe the entrypoint uses.**
+`chown -R` succeeding is not proof; prove the directory is writable by uid 1000
+the same way the container does (a real `mkdir`, since `test -w` lies about
+mode/ACL/read-only mounts):
+
+```bash
+kubectl -n multica exec multica-agent-<n> -- sh -c \
+  'p=$HOME/.pi/agent/.write-check.$$; mkdir "$p" && echo WRITABLE && rmdir "$p" || echo STILL-READ-ONLY'
+```
+
+Only `WRITABLE` means the repair held. `STILL-READ-ONLY` ⇒ the job touched the
+wrong path: re-read step 1, and confirm with
+`findmnt -T $HOME/.pi` that `/mnt/pi` is the subPath actually mounted there.
 
 **Warnings, in order of how much they cost you:**
 
@@ -836,20 +870,25 @@ Two changes, and both are needed:
    stack trace later:
 
 ```text
-[entrypoint] FATAL: /home/agent/.pi/agent không ghi được bởi uid 1000 (owner=root:root mode=755) — pi sẽ chết với 'EACCES ... mkdir trust.json.lock'; sửa owner/mode của thư mục này ...
+[entrypoint] FATAL: /home/agent/.pi/agent không ghi được bởi uid 1000 (owner=root mode=755) — pi sẽ chết với 'EACCES ... mkdir trust.json.lock'; sửa owner/mode của thư mục này ...
 ```
 
-After upgrading the image, a healthy start logs these two lines (and nothing
+After upgrading the image, a healthy start logs these three lines (and nothing
 about secrets):
 
 ```text
-[entrypoint] dir_writable    = /home/agent/.pi/agent (owner=agent:agent mode=755)
-[entrypoint] dir_writable    = /home/agent/.multica (owner=agent:agent mode=755)
+[entrypoint] dir_writable    = /home/agent/.pi/agent (owner=agent mode=755)
+[entrypoint] dir_writable    = /home/agent/.multica (owner=agent mode=755)
 [entrypoint] pi_models       = /run/pi-models (2 file(s) → /home/agent/.pi/agent)
 ```
 
 `WARN: pi_models /run/pi-models không có — dùng model config sẵn trong image`
-means the ConfigMap is missing or not mounted (§3e) — the pod still starts.
+means the ConfigMap is missing or not mounted (§3e) — the pod still starts. Do
+**not** read that WARN as success after a rollout: the `WRITABLE` check above
+proves uid 1000 can write, but the model config is then whatever is already on
+the PVC (the old `models.json`) or baked into the image, and it will **not** be
+updated from the ConfigMap. Treat this WARN as "the `pi-models` mount is still
+wrong" until it disappears.
 
 ### Before rolling out: check the two healthy pods read-only
 

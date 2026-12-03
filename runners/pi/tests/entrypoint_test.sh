@@ -512,10 +512,44 @@ else
   bad "case13b pi-models rỗng làm chết container (exit $rc)"
 fi
 
+# ── Case 14: rác `.write-probe.<pid>` còn sót ⇒ WARN + thử tên khác, KHÔNG FATAL ──
+# `mkdir` fail vì TÊN ĐÃ TỒN TẠI không phải lỗi quyền. PID bị tái sử dụng (entrypoint
+# là con của tini) nên một lần start bị kill giữa mkdir và rmdir để lại đúng tên đó;
+# nếu preflight FATAL vì nó, thông điệp tự mâu thuẫn (owner=agent mode=755 mà bảo
+# "không ghi được") và đẩy user đi chown một thư mục vốn đã đúng.
+# Mô phỏng chính xác: chèn vào bản copy (chạy cùng PID) một lần tạo rác TRƯỚC khi
+# tới preflight, y như lần chạy trước để lại.
+new_case probe-leftover
+printf 'dummy-pat-not-a-secret\n' > "$CASE_DIR/multica-pat"
+sed -i '2i mkdir -p "$HOME/.pi/agent" "$HOME/.pi/agent/.write-probe.$$" 2>/dev/null || true' \
+  "$CASE_DIR/entrypoint.sh"
+rc=0
+run_case MULTICA_SERVER_URL=https://stub.invalid || rc=$?
+if [ "$rc" -eq 0 ] && grep -qF "starting daemon" "$CASE_DIR/out.log"; then
+  ok "case14 còn rác .write-probe.<pid>: vẫn start được (exit 0)"
+else
+  bad "case14 rác .write-probe.<pid> làm FATAL oan (exit $rc, err: $(grep -F 'FATAL' "$CASE_DIR/err.log" | head -1))"
+fi
+if grep -qF 'FATAL' "$CASE_DIR/err.log"; then
+  bad "case14 có dòng FATAL dù thư mục ghi được (rác bị coi là lỗi quyền)"
+else
+  ok "case14 thư mục ghi được: không FATAL"
+fi
+if grep -qF 'đã tồn tại' "$CASE_DIR/out.log"; then
+  ok "case14 log WARN nêu rác còn sót (không im lặng bỏ qua)"
+else
+  bad "case14 không log WARN về .write-probe còn sót"
+fi
+if find "$CASE_DIR/home/.pi/agent" -maxdepth 1 -name '.write-probe*' | grep -q .; then
+  bad "case14 còn sót thư mục .write-probe trong \$HOME/.pi/agent sau khi start"
+else
+  ok "case14 không để lại .write-probe trong \$HOME/.pi/agent"
+fi
+
 
 echo
 if [ "$FAILS" -ne 0 ]; then
   echo "RESULT: FAIL ($FAILS assertion(s) failed)" >&2
   exit 1
 fi
-echo "RESULT: PASS (9 behaviour/env-file cases + 4 preflight directory cases + 2 pi-models cases)"
+echo "RESULT: PASS (9 behaviour/env-file cases + 4 preflight directory cases + 1 probe-collision case + 2 pi-models cases)"
