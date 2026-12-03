@@ -833,7 +833,7 @@ kubectl -n multica run pvc-owner-fix --rm -it --restart=Never \
     "volumes":[{"name":"data","persistentVolumeClaim":{"claimName":"<claim-of-step-1>"}}]}}'
 ```
 
-**Do not delete the pod to "free" the volume.** These pods belong to the
+**Do not delete the pod to "free" the volume for this job.** These pods belong to the
 StatefulSet (`replicas: 3`, `podManagementPolicy: Parallel`), so the controller
 recreates one within seconds — the volume never becomes free — and the
 replacement can land on a *different* node, because the manifest sets no
@@ -842,6 +842,12 @@ until the volume lands back on that node, and nothing in this runbook would tell
 you why. `ReadWriteOnce` restricts a volume to one **node**, not to one pod:
 several pods on the *same* node may mount it at once, which is exactly what the
 job needs while the pod keeps restarting.
+
+This does not contradict the two places below/above where a pod **is** deleted
+(the empty-directory variant (A) shortcut above, and the one-at-a-time rollout
+at the end of this document): there you *want* the pod recreated and accept
+losing the tasks on it. Neither of them makes the volume free for a job — the
+point of those steps is the replacement pod, not the attachment.
 
 If the job fails with `Multi-Attach error` or `volume is already used by
 pod(s)`, or stays `Pending` with an attach failure, it landed on the wrong node.
