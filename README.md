@@ -13,10 +13,58 @@ pi coding agent, built and published as
 ```bash
 docker build -t pi-runner:local runners/pi
 bash runners/pi/tests/image_contract_test.sh pi-runner:local   # env file → daemon start
+bash runners/pi/tests/rust_toolchain_test.sh pi-runner:local    # Rust build/test/fmt/clippy + gdb, uid 1000
 docker run --rm --entrypoint sh pi-runner:local /usr/local/lib/pi-runner/tests/tts_test.sh
 ```
 
 Deploying: see [`deploy/k8s/README.md`](deploy/k8s/README.md).
+
+## Rust toolchain
+
+`rustc`, `cargo`, `rustfmt` and `clippy` are installed for uid 1000 — build,
+test, format, lint and debug from inside a task, no network at run time.
+
+```bash
+cargo new demo && cd demo
+cargo build && cargo test
+cargo fmt --check          # or: cargo fmt
+cargo clippy -- -D warnings
+RUST_BACKTRACE=1 cargo run -- …    # backtrace with src/…:line frames
+gdb -batch -ex run -ex bt --args ./target/debug/demo   # frames with file:line
+```
+
+| | |
+| --- | --- |
+| Version | pinned `RUST_VERSION` in the Dockerfile (**1.100.1**), dist date `2026-11-27` |
+| Source | official `static.rust-lang.org/dist` tarballs, **not rustup**; each tarball is sha256-verified per arch at build time |
+| Layout | `/usr/local/lib/rust/{bin,lib,…}`, root-owned; agent cannot self-update the toolchain |
+| Components | `rustc` (+`rustdoc`, `rust-gdb`), `rust-std`, `cargo`, `clippy`, `rustfmt`, `rust-src` |
+| Not installed | `rust-docs`, `rust-analyzer`, cross targets, `lldb`, `rr` |
+| Gated | `cargo`, `rustc` — both go through `build-gate` like `npm`/`ffmpeg` |
+| Not gated | `rustfmt`, `clippy-driver` (cheap, always spawned inside a cargo slot already) |
+| Debugger | `gdb` from apt; `rust-gdb` is its wrapper |
+| Size | ~710 MB on disk (`bin` 71 MB, `lib` 620 MB incl. `rustlib` 265 MB and `rust-src` 83 MB, `libLLVM` ~199 MB, `librustc_driver` ~157 MB) |
+
+`PATH` order is `gate-bin` → `/usr/local/lib/rust/bin` → the rest, and
+`/etc/profile.d/zz-pi-runner-rust.sh` **appends** the Rust `bin` for login shells
+(appendix, not prepend: `/etc/profile` overwrites `PATH` and `gate-bin` must stay
+first). So `cargo`/`rustc` resolve to the gate in every shell, and a nested
+`cargo`→`rustc` inherits `PI_BUILD_GATE_HELD` and passes through instead of
+asking for a second slot — `PI_BUILD_SLOTS=1` is enough to run a full build.
+
+**Changing the version**: bump `RUST_VERSION` + `RUST_DIST_DATE` and the
+`SHA_*` table in the same Dockerfile block (values from
+`https://static.rust-lang.org/dist/<date>/channel-rust-stable.toml`). The build
+fails on a hash mismatch, on a missing `bin/` entry, and on a version or release
+commit (`20ddd0171` for this release) that does not match the pin.
+
+**Do not strip** `librustc_driver-*.so`: `strip --strip-debug` makes
+`rustc`/`rustdoc`/`rustfmt`/`clippy-driver` segfault, for ~30 MB saved.
+
+Acceptance on the real image is `runners/pi/tests/rust_toolchain_test.sh`
+(23 assertions, `--expect-missing` negative control) — it runs as uid 1000,
+holds `PI_BUILD_SLOTS=1` while building, and requires a `src/main.rs:` frame from
+both the backtrace and `gdb bt`.
 
 ## TTS (text → audio)
 

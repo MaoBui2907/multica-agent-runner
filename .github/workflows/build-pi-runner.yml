@@ -91,6 +91,24 @@ jobs:
           docker pull "$BASE"
           bash runners/pi/tests/media_toolchain_test.sh "$BASE" --expect-missing
 
+      # HYP-332 trên image thật, uid 1000: build/test/fmt/clippy một project Rust,
+      # backtrace + `gdb -batch -ex run -ex bt` có frame `src/main.rs:`, và
+      # cargo/rustc đi qua heavy-work gate mà nested call (cargo→rustc,
+      # cargo→clippy-driver) KHÔNG đòi slot thứ hai (PI_BUILD_SLOTS=1).
+      - name: Rust toolchain — build/test/fmt/clippy + gdb, gated (uid 1000)
+        shell: bash
+        run: bash runners/pi/tests/rust_toolchain_test.sh pi-runner:contract
+
+      # Negative control: base image không có Rust, nên mọi assertion phụ thuộc
+      # Rust ở trên phải FAIL ở đó. Step này xanh ⇒ assertion không xanh-giả, và
+      # mutation "bỏ block Rust trong Dockerfile" sẽ làm step trên đỏ.
+      - name: Rust toolchain control — must fail on the bare base image
+        shell: bash
+        run: |
+          BASE=$(sed -n 's/^FROM \([^ ]*\).*/\1/p' runners/pi/Dockerfile | head -n 1)
+          docker pull "$BASE"
+          bash runners/pi/tests/rust_toolchain_test.sh "$BASE" --expect-missing
+
       # Hợp đồng TTS (HYP-167 VI, HYP-187 EN) trên image thật, chạy bằng uid 1000:
       # cả hai ngôn ngữ phải ra WAV đúng sample rate (24kHz vi / 44.1kHz en), và
       # thiếu model của một ngôn ngữ thì exit 3 chứ không fallback sang engine kia.
@@ -129,6 +147,12 @@ jobs:
             "dpkg-query -W -f='\${Installed-Size} \${Package}\n' ffmpeg 'libav*' 'libsw*' 'libpostproc*' | sort -k2"
           docker run --rm --entrypoint sh pi-runner:contract -c \
             "du -sh /usr/local/lib/pi-runner/tts; du -sh /usr/local/lib/pi-runner/tts/models/*; du -sh /usr/lib/python3/dist-packages"
+          # HYP-332: chi phí thật của toolchain Rust (không strip — strip
+          # librustc_driver làm rustc/clippy segfault, đã thử và loại).
+          docker run --rm --entrypoint sh pi-runner:contract -c \
+            "du -sh /usr/local/lib/rust /usr/local/lib/rust/lib /usr/local/lib/rust/bin; \
+             du -sh /usr/local/lib/rust/lib/rustlib/*/lib 2>/dev/null | tail -2; \
+             dpkg-query -W -f='\${Installed-Size} \${Package}\n' gdb | sort -k2"
 
   build:
     name: Build and push
