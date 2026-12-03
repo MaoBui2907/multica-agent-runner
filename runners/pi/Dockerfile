@@ -357,8 +357,18 @@ RUN set -eux; \
     # A login shell must still be able to *run* a gated tool: the gate resolves
     # the real binary from PATH, which only works because zz-pi-runner-rust.sh
     # put /usr/local/lib/rust/bin back after /etc/profile reset PATH.
-    bash -lc 'rustc --version' | grep -F 1.100.1; \
-    sh -lc 'cargo --version' | grep -F 1.100.1; \
+    # The gate keeps its slot state under $HOME/.pi-runner, and this RUN is root
+    # with HOME=/home/agent — so redirect it, or these two lines create a
+    # root-owned /home/agent/.pi-runner and the guard at the end of this block
+    # (correctly) fails the build. Redirect the gate's own state, not HOME: it is
+    # the tool that writes state, and HOME must stay the agent's real login HOME
+    # for the assertion to mean anything.
+    GATE_STATE=/tmp/login-shell-gate; \
+    PI_BUILD_SLOT_DIR="$GATE_STATE/slots" PI_BUILD_GATE_LOG="$GATE_STATE/log" \
+      bash -lc 'rustc --version' | grep -F 1.100.1; \
+    PI_BUILD_SLOT_DIR="$GATE_STATE/slots" PI_BUILD_GATE_LOG="$GATE_STATE/log" \
+      sh -lc 'cargo --version' | grep -F 1.100.1; \
+    rm -rf "$GATE_STATE"; \
     du -sh /usr/local/lib/rust; \
     # Build-time gate self-check: the test suite must pass in the image, not
     # only on a laptop (it is the only proof the semaphore really caps). HOME is

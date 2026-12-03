@@ -43,15 +43,17 @@ gdb -batch -ex run -ex bt --args ./target/debug/demo   # frames with file:line
 | Gated | `cargo`, `rustc` — both go through `build-gate` like `npm`/`ffmpeg` |
 | Not gated | `rustfmt`, `clippy-driver` (cheap, always spawned inside a cargo slot already) |
 | Debugger | `gdb` from apt; `rust-gdb` is its wrapper |
-| Size | ~709 MB on disk — `bin` 71 MB (cargo 36, clippy-driver 16, rustdoc 13, rustfmt 5.4), `lib` 620 MB: `libLLVM` 199 MB, `librustc_driver` 157 MB, `rustlib/` 265 MB (std rlibs 161 MB + `rust-src` 83 MB) |
+| Size | ~709 MB on disk (CI `du` = 708 MB) — `bin` 71 MB (cargo 36, clippy-driver 16, rustdoc 13, rustfmt 5.4), `lib` 620 MB: `libLLVM` 199 MB, `librustc_driver` 157 MB, `rustlib/` 265 MB (std rlibs 161 MB + `rust-src` 83 MB) |
 
 Size is measured, not estimated: `du -sh /usr/local/lib/rust` inside the image.
-It **exceeds** the 500 MB budget set for this change (HYP-332 D7). The budget's
-fallback — `strip --strip-debug` — was tried and rejected with evidence (see
-below): it corrupts `librustc_driver` and segfaults every tool, for 1 MB saved.
-Dropping `rust-src` would bring it to ~626 MB, still over budget; the decision
-(raise the budget vs drop a component) is recorded on the issue, not silently
-made here.
+The budget for this toolchain was **raised to 750 MB** (HYP-332 D7, decided
+2026-12-03) after measuring: keep `rust-src`, **no strip**, ship 708–711 MB as is.
+The original 500 MB budget's fallback — `strip --strip-debug` — was tried and
+rejected with evidence (see *Changing the version* below): it corrupts
+`librustc_driver` (`section .rodata can't be allocated in segment 4`) and
+segfaults every tool at `--version`, for 1 MB saved. Dropping `rust-src` would
+only get to ~626 MB and lose the std sources, which costs more than 80 MB of disk
+is worth here.
 
 `PATH` order is `gate-bin` → `/usr/local/lib/rust/bin` → the rest, and
 `/etc/profile.d/zz-pi-runner-rust.sh` **appends** the Rust `bin` for login shells
