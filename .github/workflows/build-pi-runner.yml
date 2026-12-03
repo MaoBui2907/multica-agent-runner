@@ -235,7 +235,16 @@ jobs:
     # vẫn chỉ xảy ra khi push main / tag v* / dispatch — giữ nguyên ngữ nghĩa cũ.
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # HYP-345 Việc 1: 30 → 50 phút, có cơ sở ĐO ĐƯỢC trên run 47075892229 (head
+    # 4ad522e, cold build 0 layer CACHED): job start 09:31:21 → image push XONG
+    # 10:01:12 = 29.86 min, còn ~1.5 min export cache nữa thì bị cancel ở trần
+    # 30m (10:01:21). Layer arm64 dưới QEMU là critical path (tổng 1598s / 26.6 min
+    # so với amd64 287s / 4.8 min). Vì run bị cancel ĐÚNG LÚC ghi cache export,
+    # index cache không được cập nhật ⇒ 31 blob vừa ghi thành mồ côi, cache mất
+    # trắng và lần sau lại cold. Nâng trần để lần cold đầu tiên chạy HẾT và export
+    # cache thành công; các lần publish main sau đó về 11–18 min (3 lần gần nhất:
+    # 16m43s, 18m41s, 11m43s) vì cache đã có.
+    timeout-minutes: 50
     outputs:
       digest: ${{ steps.build.outputs.digest }}
     steps:
@@ -301,10 +310,15 @@ jobs:
           provenance: false
           sbom: false
 
+  # HYP-345 Việc 2: `verify` chỉ có nghĩa khi `build` THẬT SỰ trả digest. Trước
+  # đây điều kiện chỉ là `!= pull_request`, nên khi `build` bị cancel (chạm trần
+  # timeout) output `digest` rỗng ⇒ `verify` bị SKIPPED trong im lặng và image đã
+  # publish vẫn không được smoke test — đúng run 47075892229: `latest`/`main` trỏ
+  # vào image chưa qua `verify` mà run chỉ hiện "cancelled" mơ hồ.
   verify:
     name: Verify runtime contract (${{ matrix.platform }})
     needs: build
-    if: github.event_name != 'pull_request'
+    if: github.event_name != 'pull_request' && needs.build.outputs.digest != ''
     runs-on: ubuntu-latest
     timeout-minutes: 20
     strategy:
@@ -391,3 +405,38 @@ jobs:
             --user 1000:1000 \
             --mount type=tmpfs,destination=/home/agent \
             --entrypoint sh "$IMAGE" -ec 'pi --version | grep -F "Pi-Bolt"'
+
+  # HYP-345 Việc 2 — "publish một nửa" không bao giờ được trông giống "xong".
+  # Khi `build` kết thúc mà `digest` rỗng (cancel/timeout/fail) thì image có thể đã
+  # được push dở và `verify` đã bị skip; không có job này thì run chỉ hiện
+  # "cancelled" mà không nói đúng nguyên nhân.
+  #
+  # Bắt buộc là JOB RIÊNG, không phải step cuối của `build`: job bị cancel/timeout
+  # thì không step nào sau nó chạy. `if: always()` để vẫn chạy khi `build` đỏ/bị
+  # cancel, kèm `!= pull_request` để PR (nơi `build` cố ý không chạy) không sinh
+  # đường đỏ thường trực.
+  publish-report:
+    name: Publish report — digest có thật, verify đã chạy
+    needs: build
+    if: always() && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Publish không được "một nửa"
+        shell: bash
+        env:
+          BUILD_RESULT: ${{ needs.build.result }}
+          DIGEST: ${{ needs.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          echo "build.result = ${BUILD_RESULT}"
+          echo "build.outputs.digest = '${DIGEST}'"
+          if [ "$BUILD_RESULT" != "success" ]; then
+            echo "::error::job build kết thúc với result=${BUILD_RESULT} (cần 'success') ⇒ image có thể đã publish MỘT NỬA và verify đã KHÔNG chạy." >&2
+            exit 1
+          fi
+          if [ -z "$DIGEST" ]; then
+            echo "::error::build success nhưng không trả digest ⇒ image có thể đã publish MỘT NỬA / verify không chạy." >&2
+            exit 1
+          fi
+          echo "OK: build success + digest có giá trị (${DIGEST}) ⇒ verify chạy trên đúng digest này."
