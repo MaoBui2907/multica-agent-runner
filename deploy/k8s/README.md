@@ -544,12 +544,15 @@ Two mechanisms ship in the image, both configured by env in the manifest:
 
 | Mechanism | What it does | Knob |
 | --- | --- | --- |
-| `build-gate` | The heavy tools that actually exist in this image — **`npm`, `npx`, `yarn`, `corepack`, `make`, `gcc`, `g++`, `ffmpeg`** — are symlinked into `/usr/local/lib/pi-runner/gate-bin`, first on `PATH` (the Dockerfile loops over the wider list `npm npx yarn corepack pnpm node-gyp make gcc g++ cc go cargo rustc cmake ffmpeg` and **skips whatever is not installed**; since HYP-98 the image ships `make`/`gcc`/`g++`, so they resolve through the gate too; `cc` also resolves via gcc; Go/Rust/cmake/pnpm/node-gyp remain uninstalled). `ffmpeg` is gated on purpose (HYP-165): one runaway encode would OOM-kill every task on the pod, while the gate caps concurrent encodes at `PI_BUILD_SLOTS` and makes their process group killable by `memory-brake`. **`ffprobe` is deliberately NOT gated** — it is cheap and called per probe, so gating it would only queue probes behind builds; it stays at `/usr/bin/ffprobe`. At most `PI_BUILD_SLOTS` of them run at once, enforced with `flock` slots. Extra builds wait, then exit 75 with a clear message after `PI_BUILD_WAIT_TIMEOUT`. | `PI_BUILD_SLOTS` (default 2), `PI_BUILD_WAIT_TIMEOUT` (900 s) |
+| `build-gate` | The heavy tools that actually exist in this image — **`npm`, `npx`, `yarn`, `corepack`, `make`, `gcc`, `g++`, `cargo`, `rustc`, `ffmpeg`** — are symlinked into `/usr/local/lib/pi-runner/gate-bin`, first on `PATH` (the Dockerfile loops over the wider list `npm npx yarn corepack pnpm node-gyp make gcc g++ cc go cargo rustc cmake ffmpeg` and **skips whatever is not installed**; since HYP-98 the image ships `make`/`gcc`/`g++`, and since HYP-332 it ships `cargo`/`rustc` from the dist-installed toolchain under `/usr/local/lib/rust`, so they resolve through the gate too; `cc` also resolves via gcc; Go/cmake/pnpm/node-gyp remain uninstalled). `ffmpeg` is gated on purpose (HYP-165): one runaway encode would OOM-kill every task on the pod, while the gate caps concurrent encodes at `PI_BUILD_SLOTS` and makes their process group killable by `memory-brake`. **`ffprobe` is deliberately NOT gated** — it is cheap and called per probe, so gating it would only queue probes behind builds; it stays at `/usr/bin/ffprobe`. **`rustfmt` and `clippy-driver` are deliberately NOT gated either** (HYP-332 D5): they are cheap and are spawned by `cargo fmt`/`cargo clippy` inside the cargo slot the parent call already holds, so gating them would only queue formatting behind builds; they stay at `/usr/local/lib/rust/bin`. A nested gated call (cargo → rustc, cargo → cc) inherits `PI_BUILD_GATE_HELD` and passes straight through, so one `cargo build` holds exactly one slot instead of deadlocking on itself. At most `PI_BUILD_SLOTS` of them run at once, enforced with `flock` slots. Extra builds wait, then exit 75 with a clear message after `PI_BUILD_WAIT_TIMEOUT`. | `PI_BUILD_SLOTS` (default 2), `PI_BUILD_WAIT_TIMEOUT` (900 s) |
 | `memory-brake` | Samples the cgroup every 5 s against **working set** = `memory.current − inactive_file` (the metric k8s evicts on — *not* `memory.current`, which counts reclaimable page cache). If the working set stays above `PI_MEM_BRAKE_PCT` of `memory.max` for `PI_MEM_BRAKE_HOLD_SECS`, it TERM/KILLs the **process group** of the builds recorded by `build-gate` — never an agent session, never the daemon. Turns a whole-pod OOMKill into one killed build. | `PI_MEM_BRAKE_PCT` (85), `PI_MEM_BRAKE_METRIC` (`working_set`; `anon` or `current` for debugging), `PI_MEM_BRAKE_HOLD_SECS` (20) |
 
 The gate re-prepends itself in `/etc/profile.d/zz-pi-runner-gate.sh` because
 `/etc/profile` in this image overwrites `PATH`, which would otherwise let
-`bash -lc 'npm install'` skip the gate.
+`bash -lc 'npm install'` skip the gate. `zz-pi-runner-rust.sh` (HYP-332) then
+**appends** `/usr/local/lib/rust/bin` to the same login-shell `PATH`: appended,
+never prepended, so `gate-bin` keeps winning for `cargo`/`rustc` while the
+ungated `rustfmt`/`clippy-driver` stay callable by name in a login shell.
 
 ### Slot records: why the N-th build survives a killed wrapper — and why it is reaped
 
@@ -691,7 +694,10 @@ bash -n runners/pi/entrypoint.sh
 bash runners/pi/tests/entrypoint_test.sh   # behaviour + preflight pi-agent + pi-models cases, stubs only
 bash runners/pi/tests/media_toolchain_test.sh <image>              # ffmpeg gated / ffprobe not (needs docker)
 bash runners/pi/tests/media_toolchain_test.sh <image> --expect-missing  # negative control, must fail on a bare base image
-shellcheck runners/pi/entrypoint.sh runners/pi/tests/media_toolchain_test.sh
+bash runners/pi/tests/rust_toolchain_test.sh <image>               # Rust: build/test/fmt/clippy + gdb, gated (needs docker)
+bash runners/pi/tests/rust_toolchain_test.sh <image> --expect-missing    # negative control, must fail on a bare base image
+bash runners/pi/tests/rust_dist_checksums.sh arm64                 # bảng sha trong Dockerfile vs tarball thật (no docker)
+shellcheck runners/pi/entrypoint.sh runners/pi/tests/media_toolchain_test.sh runners/pi/tests/rust_toolchain_test.sh runners/pi/tests/rust_dist_checksums.sh
 actionlint .github/workflows/build-pi-runner.yml
 kubeconform -strict -summary deploy/k8s/pi-runner.yaml
 kubeconform -strict -summary deploy/k8s/pi-runner-statefulset.yaml
@@ -713,6 +719,20 @@ it just built, plus the `--expect-missing` control against
 only goes green when the tool assertions fail there, and it prints the measured
 image size, the `ffmpeg -version` line and the `dpkg-query` Installed-Size of the
 ffmpeg packages.
+
+The same job runs `rust_toolchain_test.sh` on the image it just built, plus its
+`--expect-missing` control against the base image: uid 1000 must build, test,
+`fmt --check` and `clippy -D warnings` a real crate, get a `src/main.rs:` frame
+from both `RUST_BACKTRACE=1` and `gdb -batch -ex run -ex bt`, and hold exactly
+one gate slot for the whole `cargo build` with `PI_BUILD_SLOTS=1` (a nested
+`rustc` asking for a second slot would exit 75 after the wait timeout). The
+control only goes green when every Rust-dependent assertion fails on the base
+image, so dropping the Rust block from the Dockerfile turns the real step red
+instead of silently passing. Two more steps cover the parts the image cannot
+show by itself: `cargo fetch` of a pinned `itoa` (crates.io egress really works
+for uid 1000) and `rust_dist_checksums.sh arm64` (the per-arch sha256 table in
+the Dockerfile matches the real tarballs — a wrong arm64 hash would otherwise
+only surface in the multi-arch publish job).
 
 The `entrypoint-contract` job in `build-pi-runner.yml` runs the same test on
 every push to `main`, on a `v*` tag, and on `workflow_dispatch`, and it also runs

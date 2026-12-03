@@ -13,15 +13,20 @@ ARG PIBOLT_VERSION=bolt-v1.3.0
 # xz-utils             : giải nén release pi-bolt
 # python3/pip, make, g++, pkg-config, unzip/zip, rsync, file, procps, sqlite3,
 # git-lfs              : toolchain hệ thống cho agent builds (HYP-98). Deliberately
-#                        NO docker/kubectl/cmake (out of scope).
+#                        NO docker/kubectl/cmake (out of scope). Rust KHÔNG cài qua
+#                        apt: xem block "Rust toolchain" bên dưới (HYP-332).
 # ffmpeg               : media probe/transcode/cắt/đóng gói (HYP-165); `ffprobe`
 #                        đi kèm trong cùng package Debian. Không pin version
 #                        (bản vá codec tới qua bookworm-security). Deliberately
 #                        NO ffmpeg-full, no GPU encode, no imagemagick.
+# gdb                  : debug binary/test Rust (HYP-332 D4); `rust-gdb` của
+#                        toolchain chỉ là wrapper gọi `gdb` này. Cùng chính sách
+#                        với ffmpeg: apt + không pin (bản vá đi qua
+#                        bookworm-security). Deliberately NO lldb, no rr.
 RUN apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates curl git openssh-client jq tini openssl xz-utils \
       python3 python3-pip make g++ pkg-config unzip zip rsync file procps sqlite3 git-lfs \
-      ffmpeg \
+      ffmpeg gdb \
  && rm -rf /var/lib/apt/lists/*
 
 # ── non-root user (UID 1000 khớp fsGroup trong StatefulSet) ─
@@ -31,7 +36,10 @@ RUN usermod -l agent -d /home/agent -m -s /bin/bash node \
 USER agent
 ENV HOME=/home/agent
 # gate-bin first: heavy build/install tools resolve to build-gate there (HYP-48).
-ENV PATH="/usr/local/lib/pi-runner/gate-bin:/home/agent/.local/bin:/home/agent/.npm-global/bin:${PATH}"
+# /usr/local/lib/rust/bin sits right after it so `cargo`/`rustc` still hit the
+# gate first (HYP-332), while the cheap tools that are deliberately NOT gated
+# (`rustfmt`, `clippy-driver`) are reachable by name.
+ENV PATH="/usr/local/lib/pi-runner/gate-bin:/usr/local/lib/rust/bin:/home/agent/.local/bin:/home/agent/.npm-global/bin:${PATH}"
 WORKDIR /home/agent
 
 # ── multica CLI ────────────────────────────────────────────
@@ -95,6 +103,98 @@ RUN set -eux; \
     install -m 0755 /tmp/gh-extract/bin/gh /usr/local/bin/gh-real; \
     rm -rf /tmp/gh.tgz /tmp/gh-extract; \
     /usr/local/bin/gh-real --version
+
+# ── Rust toolchain (HYP-332) ───────────────────────────────
+# Official dist tarballs, NOT rustup — same precedent as pi-bolt/gh: the
+# binaries are root-owned under /usr/local, so uid 1000 runs them but cannot
+# self-update the toolchain. There is also no rustup shim in front of the gate
+# (the gate sees the real `cargo`/`rustc`) and no `rust-toolchain.toml` can pull
+# an unpinned toolchain at run time.
+#
+# Version + per-arch sha256 come straight from channel-rust-stable.toml (dist
+# date below), so re-pinning is one ARG plus this table — never "latest".
+# sha256sum -c runs on every tarball; a hash mismatch fails the build.
+#
+# Components: rustc (ships rustdoc, rust-gdb), rust-std, cargo, clippy,
+# rustfmt, rust-src. NOT installed on purpose: rust-docs (nặng, không dùng),
+# rust-analyzer (pi-bolt không có consumer LSP), cross-targets (follow-up, không
+# phải v1). Debug = chạy binary/test dưới `gdb` (apt, ở trên) hoặc `rust-gdb`;
+# lldb/rr/remote-debug nằm ngoài phạm vi.
+ARG RUST_VERSION=1.100.1
+ARG RUST_DIST_DATE=2026-11-27
+RUN set -eux; \
+    case "${TARGETARCH}" in \
+      amd64) RUST_ARCH=x86_64-unknown-linux-gnu; \
+             SHA_RUSTC=e8e8f0a79da23a7526aea34f2da59e96ea8f51e4ef5e5a3831f71f41e63a495e; \
+             SHA_RUST_STD=27c6ff8ce7d6a968dc98c74e0c214a92a1e7b61d7c2b027189040bc649a4bdc1; \
+             SHA_CARGO=f0a81f7ea2e3238e85fadb3b9f5bc03111ed368697a04dd350567f6ed836d638; \
+             SHA_CLIPPY=b52b5e99cefde12a46f861c39f335a4fc441e5c56bddf1f4884536ebf29a6fd7; \
+             SHA_RUSTFMT=26c96dbf9253c9be9c340233d91ca9e385095335fd8a97a2698373e188620461 ;; \
+      arm64) RUST_ARCH=aarch64-unknown-linux-gnu; \
+             SHA_RUSTC=1c195c642704e29d908f784e4df6b3fd90bc792f8ac8a1b222b1dfa36c8f9e40; \
+             SHA_RUST_STD=0d3133492cb063e54073458f05dc59d7ec05a944f6942f47854b6aef74b6ec26; \
+             SHA_CARGO=c1996df187de68a3b637a211424ad17988c78eed483199067333081f38989ee9; \
+             SHA_CLIPPY=36a39a923464d01444ec50b61704abbeefff2f226ad1b0b12e3081f6852aad9c; \
+             SHA_RUSTFMT=c6a64e6b7fd254fb1aa30c64dc41df583f55a3366f42831b1a2d3103701eeea4 ;; \
+      *) echo "unsupported TARGETARCH: ${TARGETARCH}" >&2; exit 1 ;; \
+    esac; \
+    # rust-src là component arch-independent: cùng một file cho cả 2 kiến trúc.
+    SHA_RUST_SRC=7fa2b6310c255785f6567c5745b38a7c75070703f777d0c8c53a867019b31128; \
+    PREFIX=/usr/local/lib/rust; \
+    DIST="https://static.rust-lang.org/dist/${RUST_DIST_DATE}"; \
+    mkdir -p /tmp/rust-dist "$PREFIX"; \
+    for spec in \
+      "rustc ${SHA_RUSTC} -${RUST_ARCH}" \
+      "rust-std ${SHA_RUST_STD} -${RUST_ARCH}" \
+      "cargo ${SHA_CARGO} -${RUST_ARCH}" \
+      "clippy ${SHA_CLIPPY} -${RUST_ARCH}" \
+      "rustfmt ${SHA_RUSTFMT} -${RUST_ARCH}" \
+      "rust-src ${SHA_RUST_SRC}"; do \
+      set -- $spec; \
+      comp=$1; sha=$2; suffix=${3:-}; \
+      file="${comp}-${RUST_VERSION}${suffix}.tar.xz"; \
+      curl -fsSL -o "/tmp/rust-dist/${file}" "${DIST}/${file}"; \
+      echo "${sha}  /tmp/rust-dist/${file}" | sha256sum -c -; \
+      tar -xJf "/tmp/rust-dist/${file}" -C /tmp/rust-dist; \
+      sh "/tmp/rust-dist/${file%.tar.xz}/install.sh" --prefix="$PREFIX" --disable-ldconfig; \
+    done; \
+    rm -rf /tmp/rust-dist; \
+    # Build-time assertions: the pinned version is the one that runs, the bin/ set
+    # promised by the issue exists, and every component comes from the same
+    # release commit (rustfmt/clippy report their own version numbers, so the
+    # commit id is the pin that actually covers them).
+    export PATH="$PREFIX/bin:$PATH"; \
+    for b in rustc rustdoc cargo rustfmt cargo-fmt cargo-clippy clippy-driver rust-gdb; do \
+      test -x "$PREFIX/bin/$b"; \
+    done; \
+    rustc --version | grep -F "${RUST_VERSION}"; \
+    rustdoc --version | grep -F "${RUST_VERSION}"; \
+    cargo --version | grep -F "${RUST_VERSION}"; \
+    rustfmt --version | grep -F 20ddd0171; \
+    clippy-driver --version | grep -F 20ddd0171; \
+    # rust-gdb chỉ là wrapper của gdb (apt, cùng image) — assert cả hai có mặt.
+    rust-gdb --version | head -n 1 | grep -F "GNU gdb"; \
+    # Defensive: cài bằng root nhưng không được để lại state root-owned trong
+    # HOME của agent (uid 1000 sẽ không ghi được ở runtime).
+    test ! -e /home/agent/.cargo; \
+    du -sh "$PREFIX"; du -sh "$PREFIX/lib"; \
+    # Login shells: /etc/profile overwrite PATH trong image này (xem
+    # gate-profile.sh), nên gate-bin được re-prepend ở đó nhưng
+    # /usr/local/lib/rust/bin sẽ rơi khỏi PATH — `cargo` khi đó vẫn resolve qua
+    # gate, còn gate thì resolve tool thật từ PATH và sẽ exit 127. Append (không
+    # prepend: gate-bin phải đứng đầu) thư mục Rust cho login shell.
+    printf '%s\n' \
+      '# /etc/profile.d/zz-pi-runner-rust.sh — giữ /usr/local/lib/rust/bin trên' \
+      '# PATH của login shell (HYP-332). Append, không prepend: gate-bin phải' \
+      '# đứng đầu để cargo/rustc vẫn đi qua heavy-work gate.' \
+      'case ":${PATH}:" in' \
+      '  *:/usr/local/lib/rust/bin:*) ;;' \
+      '  *) PATH="${PATH}:/usr/local/lib/rust/bin" ;;' \
+      'esac' \
+      'export PATH' \
+      > /etc/profile.d/zz-pi-runner-rust.sh; \
+    chmod 0644 /etc/profile.d/zz-pi-runner-rust.sh; \
+    bash -lc 'command -v rustfmt' | grep -qx "$PREFIX/bin/rustfmt"
 
 # ── TTS: python stack cho 2 engine (HYP-167 VI, HYP-187 EN) ──
 # Một engine cho mỗi ngôn ngữ, không fallback; engine + model dir nằm trong
@@ -222,8 +322,8 @@ RUN set -eux; \
     # "discover" tools that are not really installed.
     # The list is a superset on purpose: npm/npx/yarn/corepack ship with the
     # base image; make/gcc/g++/cc are apt-installed above (HYP-98) and get gated
-    # automatically. cargo/go/cmake/pnpm/node-gyp stay uninstalled and are
-    # skipped by the loop.
+    # automatically (cargo/rustc come from the Rust block above, HYP-332).
+    # go/cmake/pnpm/node-gyp stay uninstalled and are skipped by the loop.
     # ffmpeg is gated on purpose (HYP-165): the pod runs memory.oom.group=1 with
     # swap.max=0, so one runaway encode kills every task on the pod; the gate
     # caps it at PI_BUILD_SLOTS concurrent encodes and hands its process group
@@ -239,13 +339,37 @@ RUN set -eux; \
     # non-login shell AND in a login shell (which is where /etc/profile wipes
     # PATH — the reason gate-profile.sh exists). An image where either path
     # escapes the gate is not shippable.
-    for t in npm ffmpeg; do \
+    for t in npm ffmpeg cargo rustc; do \
       command -v "$t" | grep -qx "/usr/local/lib/pi-runner/gate-bin/$t"; \
       bash -lc "command -v $t" | grep -qx "/usr/local/lib/pi-runner/gate-bin/$t"; \
       sh -lc "command -v $t" | grep -qx "/usr/local/lib/pi-runner/gate-bin/$t"; \
     done; \
     # ffprobe must NOT be gated (HYP-165): it still resolves to the real binary.
     test "$(command -v ffprobe)" = /usr/bin/ffprobe; \
+    # rustfmt/clippy-driver must NOT be gated (HYP-332 D5): they are cheap and
+    # are spawned by `cargo fmt`/`cargo clippy` inside the cargo slot already.
+    # Gating them would only queue formatting behind builds.
+    for t in rustfmt clippy-driver; do \
+      test ! -e "/usr/local/lib/pi-runner/gate-bin/$t"; \
+      test "$(command -v "$t")" = "/usr/local/lib/rust/bin/$t"; \
+      test "$(bash -lc "command -v $t")" = "/usr/local/lib/rust/bin/$t"; \
+    done; \
+    # A login shell must still be able to *run* a gated tool: the gate resolves
+    # the real binary from PATH, which only works because zz-pi-runner-rust.sh
+    # put /usr/local/lib/rust/bin back after /etc/profile reset PATH.
+    # The gate keeps its slot state under $HOME/.pi-runner, and this RUN is root
+    # with HOME=/home/agent — so redirect it, or these two lines create a
+    # root-owned /home/agent/.pi-runner and the guard at the end of this block
+    # (correctly) fails the build. Redirect the gate's own state, not HOME: it is
+    # the tool that writes state, and HOME must stay the agent's real login HOME
+    # for the assertion to mean anything.
+    GATE_STATE=/tmp/login-shell-gate; \
+    PI_BUILD_SLOT_DIR="$GATE_STATE/slots" PI_BUILD_GATE_LOG="$GATE_STATE/log" \
+      bash -lc 'rustc --version' | grep -F 1.100.1; \
+    PI_BUILD_SLOT_DIR="$GATE_STATE/slots" PI_BUILD_GATE_LOG="$GATE_STATE/log" \
+      sh -lc 'cargo --version' | grep -F 1.100.1; \
+    rm -rf "$GATE_STATE"; \
+    du -sh /usr/local/lib/rust; \
     # Build-time gate self-check: the test suite must pass in the image, not
     # only on a laptop (it is the only proof the semaphore really caps). HOME is
     # redirected so the root-run tests cannot leave root-owned state under

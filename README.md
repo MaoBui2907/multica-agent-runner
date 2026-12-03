@@ -13,10 +13,101 @@ pi coding agent, built and published as
 ```bash
 docker build -t pi-runner:local runners/pi
 bash runners/pi/tests/image_contract_test.sh pi-runner:local   # env file → daemon start
+bash runners/pi/tests/rust_toolchain_test.sh pi-runner:local    # Rust build/test/fmt/clippy + gdb, uid 1000
 docker run --rm --entrypoint sh pi-runner:local /usr/local/lib/pi-runner/tests/tts_test.sh
 ```
 
 Deploying: see [`deploy/k8s/README.md`](deploy/k8s/README.md).
+
+## Rust toolchain
+
+`rustc`, `cargo`, `rustfmt` and `clippy` are installed for uid 1000 — build,
+test, format, lint and debug from inside a task, no network at run time.
+
+```bash
+cargo new demo && cd demo
+cargo build && cargo test
+cargo fmt --check          # or: cargo fmt
+cargo clippy -- -D warnings
+RUST_BACKTRACE=1 cargo run -- …    # backtrace with src/…:line frames
+gdb -batch -ex run -ex bt --args ./target/debug/demo   # frames with file:line
+```
+
+| | |
+| --- | --- |
+| Version | pinned `RUST_VERSION` in the Dockerfile (**1.100.1**), dist date `2026-11-27` |
+| Source | official `static.rust-lang.org/dist` tarballs, **not rustup**; each tarball is sha256-verified per arch at build time |
+| Layout | `/usr/local/lib/rust/{bin,lib,…}`, root-owned; agent cannot self-update the toolchain |
+| Components | `rustc` (+`rustdoc`, `rust-gdb`), `rust-std`, `cargo`, `clippy`, `rustfmt`, `rust-src` |
+| Not installed | `rust-docs`, `rust-analyzer`, cross targets, `lldb`, `rr` |
+| Gated | `cargo`, `rustc` — both go through `build-gate` like `npm`/`ffmpeg` |
+| Not gated | `rustfmt`, `clippy-driver` (cheap, always spawned inside a cargo slot already) |
+| Debugger | `gdb` from apt; `rust-gdb` is its wrapper |
+| Size | ~709 MB on disk (CI `du` = 708 MB) — `bin` 71 MB (cargo 36, clippy-driver 16, rustdoc 13, rustfmt 5.4), `lib` 620 MB: `libLLVM` 199 MB, `librustc_driver` 157 MB, `rustlib/` 265 MB (std rlibs 161 MB + `rust-src` 83 MB) |
+
+Size is measured, not estimated: `du -sh /usr/local/lib/rust` inside the image.
+The budget for this toolchain was **raised to 750 MB** (HYP-332 D7, decided
+2026-12-03) after measuring: keep `rust-src`, **no strip**, ship 708–711 MB as is.
+The original 500 MB budget's fallback — `strip --strip-debug` — was tried and
+rejected with evidence (see *Changing the version* below): it corrupts
+`librustc_driver` (`section .rodata can't be allocated in segment 4`) and
+segfaults every tool at `--version`, for 1 MB saved. Dropping `rust-src` would
+only get to ~626 MB and lose the std sources, which costs more than 80 MB of disk
+is worth here.
+
+`PATH` order is `gate-bin` → `/usr/local/lib/rust/bin` → the rest, and
+`/etc/profile.d/zz-pi-runner-rust.sh` **appends** the Rust `bin` for login shells
+(appendix, not prepend: `/etc/profile` overwrites `PATH` and `gate-bin` must stay
+first). So `cargo`/`rustc` resolve to the gate in every shell, and a nested
+`cargo`→`rustc` inherits `PI_BUILD_GATE_HELD` and passes through instead of
+asking for a second slot — `PI_BUILD_SLOTS=1` is enough to run a full build.
+
+### Cache, egress and disk
+
+- **`CARGO_HOME` is deliberately unset** → `$HOME/.cargo` (PVC-backed), so the
+  registry cache survives between runs on the same node. `target/` stays inside
+  the project: two concurrent builds of the same crate would otherwise collide.
+- **Egress to crates.io is required for any dependency.** There is no vendored
+  registry and no mirror in the image, so `cargo build` with deps needs network;
+  a dependency-free project (or one already fetched into `$HOME/.cargo`) builds
+  with `CARGO_NET_OFFLINE=1`. CI proves egress with a pinned `itoa` fetch.
+- **No automatic GC in v1.** Reclaim by hand: `cargo clean` (drops `target/`,
+  can be GBs), `rm -rf ~/.cargo/registry/{cache,src}` (registry cache, hundreds
+  of MB after a few dependency-heavy builds). The 20 Gi PVC is the only cap.
+
+### Limits
+
+- No rustup, no self-update: the toolchain is root-owned and pinned at build
+  time; a `rust-toolchain.toml` in a task's repo cannot pull another version.
+- No cross-compilation targets (amd64→arm64 or reverse), no `rust-analyzer`
+  (no LSP consumer in the agent), no `rust-docs`, no `lldb`, no `rr`.
+- `gdb` needs `ptrace` on its **own child**, which the pod allows, but the
+  node's `yama/ptrace_scope` decides: if a cluster blocks it, debugging falls
+  back to `RUST_BACKTRACE=1` / `RUST_BACKTRACE=full` in the panic output. The
+  image contract asserts both paths, so a pod that loses ptrace turns the
+  contract red instead of failing silently in a task.
+
+### Changing the version
+
+Bump `RUST_VERSION` + `RUST_DIST_DATE` and the `SHA_*` table in the same
+Dockerfile block (values from
+`https://static.rust-lang.org/dist/<date>/channel-rust-stable.toml`). The build
+fails on a hash mismatch, on a missing `bin/` entry, and on a version or release
+commit (`20ddd0171` for this release) that does not match the pin.
+`bash runners/pi/tests/rust_dist_checksums.sh [amd64|arm64|both]` verifies the
+whole table against the real tarballs without docker — the arm64 half is what CI
+runs on every PR, since a wrong hash there otherwise only shows up in the
+multi-arch publish job.
+
+**Do not strip** `librustc_driver-*.so`: `strip --strip-debug` cannot lay the
+file's segments out again ("section `.rodata' can't be allocated in segment 4")
+and leaves every tool segfaulting at `--version` — measured 709 MB → 708 MB for
+a broken toolchain. Stripping only `bin/*` is safe but saves ~4 MB.
+
+Acceptance on the real image is `runners/pi/tests/rust_toolchain_test.sh`
+(23 assertions, `--expect-missing` negative control) — it runs as uid 1000,
+holds `PI_BUILD_SLOTS=1` while building, and requires a `src/main.rs:` frame from
+both the backtrace and `gdb bt`.
 
 ## TTS (text → audio)
 
