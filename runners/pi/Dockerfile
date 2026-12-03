@@ -13,7 +13,8 @@ ARG PIBOLT_VERSION=bolt-v1.3.0
 # xz-utils             : giải nén release pi-bolt
 # python3/pip, make, g++, pkg-config, unzip/zip, rsync, file, procps, sqlite3,
 # git-lfs              : toolchain hệ thống cho agent builds (HYP-98). Deliberately
-#                        NO docker/kubectl/cmake (out of scope).
+#                        NO docker/kubectl/cmake (out of scope). Rust KHÔNG cài qua
+#                        apt: xem block "Rust toolchain" bên dưới (HYP-332).
 # ffmpeg               : media probe/transcode/cắt/đóng gói (HYP-165); `ffprobe`
 #                        đi kèm trong cùng package Debian. Không pin version
 #                        (bản vá codec tới qua bookworm-security). Deliberately

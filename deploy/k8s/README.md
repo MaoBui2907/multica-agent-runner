@@ -696,7 +696,8 @@ bash runners/pi/tests/media_toolchain_test.sh <image>              # ffmpeg gate
 bash runners/pi/tests/media_toolchain_test.sh <image> --expect-missing  # negative control, must fail on a bare base image
 bash runners/pi/tests/rust_toolchain_test.sh <image>               # Rust: build/test/fmt/clippy + gdb, gated (needs docker)
 bash runners/pi/tests/rust_toolchain_test.sh <image> --expect-missing    # negative control, must fail on a bare base image
-shellcheck runners/pi/entrypoint.sh runners/pi/tests/media_toolchain_test.sh runners/pi/tests/rust_toolchain_test.sh
+bash runners/pi/tests/rust_dist_checksums.sh arm64                 # bảng sha trong Dockerfile vs tarball thật (no docker)
+shellcheck runners/pi/entrypoint.sh runners/pi/tests/media_toolchain_test.sh runners/pi/tests/rust_toolchain_test.sh runners/pi/tests/rust_dist_checksums.sh
 actionlint .github/workflows/build-pi-runner.yml
 kubeconform -strict -summary deploy/k8s/pi-runner.yaml
 kubeconform -strict -summary deploy/k8s/pi-runner-statefulset.yaml
@@ -727,7 +728,11 @@ one gate slot for the whole `cargo build` with `PI_BUILD_SLOTS=1` (a nested
 `rustc` asking for a second slot would exit 75 after the wait timeout). The
 control only goes green when every Rust-dependent assertion fails on the base
 image, so dropping the Rust block from the Dockerfile turns the real step red
-instead of silently passing.
+instead of silently passing. Two more steps cover the parts the image cannot
+show by itself: `cargo fetch` of a pinned `itoa` (crates.io egress really works
+for uid 1000) and `rust_dist_checksums.sh arm64` (the per-arch sha256 table in
+the Dockerfile matches the real tarballs — a wrong arm64 hash would otherwise
+only surface in the multi-arch publish job).
 
 The `entrypoint-contract` job in `build-pi-runner.yml` runs the same test on
 every push to `main`, on a `v*` tag, and on `workflow_dispatch`, and it also runs

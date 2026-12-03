@@ -109,6 +109,43 @@ jobs:
           docker pull "$BASE"
           bash runners/pi/tests/rust_toolchain_test.sh "$BASE" --expect-missing
 
+      # Egress crates.io từ trong image bằng uid 1000, dep pinned (không "latest"):
+      # thiếu egress là sự cố thật của runner, nên đỏ chứ không skip. `cargo` đi
+      # qua gate như mọi lần build khác, nên step này cũng tập luôn đường gate.
+      - name: Rust egress — cargo fetch một dep pinned từ crates.io (uid 1000)
+        shell: bash
+        run: |
+          docker run --rm -i --user 1000:1000 -e HOME=/home/agent \
+            --entrypoint sh pi-runner:contract -s <<'EOS'
+          set -eu
+          T=$HOME/tmp-rust-egress
+          rm -rf "$T"; mkdir -p "$T/src"
+          printf '%s\n' \
+            '[package]' \
+            'name = "egress"' \
+            'version = "0.1.0"' \
+            'edition = "2021"' \
+            '' \
+            '[dependencies]' \
+            'itoa = "=1.0.19"' > "$T/Cargo.toml"
+          printf '%s\n' 'fn main() { let _ = itoa::Buffer::new(); }' > "$T/src/main.rs"
+          cd "$T"
+          cargo fetch
+          cargo build -q
+          test -n "$(find "$HOME/.cargo/registry/cache" -name 'itoa-1.0.19.crate' -print -quit)" \
+            || { echo 'cargo fetch không cache được itoa-1.0.19.crate' >&2; exit 1; }
+          echo "egress OK: itoa 1.0.19 fetched + built"
+          rm -rf "$T" "$HOME/.cargo"
+          EOS
+
+      # Bảng sha256 per-arch trong Dockerfile phải khớp tarball thật. arm64 là
+      # thứ dễ sai nhất và chỉ lộ ra ở job `build` multi-arch (sau push main/tag),
+      # nên verify ngay trên PR: đọc bảng sha TỪ Dockerfile + tải tarball arm64 +
+      # `sha256sum -c`. Build arm64 đầy đủ vẫn do job `build` làm (QEMU vượt 30 phút).
+      - name: Rust dist checksums — bảng sha trong Dockerfile khớp tarball arm64
+        shell: bash
+        run: bash runners/pi/tests/rust_dist_checksums.sh arm64
+
       # Hợp đồng TTS (HYP-167 VI, HYP-187 EN) trên image thật, chạy bằng uid 1000:
       # cả hai ngôn ngữ phải ra WAV đúng sample rate (24kHz vi / 44.1kHz en), và
       # thiếu model của một ngôn ngữ thì exit 3 chứ không fallback sang engine kia.
