@@ -439,7 +439,11 @@ for d in "$CASE_DIR/home/.pi/agent" "$CASE_DIR/home/.multica" "$CASE_DIR/ws"; do
   fi
 done
 # Thư mục thử phải được dọn: không để rác lại trong $HOME/.pi/agent.
-if ls -a "$CASE_DIR/home/.pi/agent" | grep -q 'write-probe'; then
+# HYP-335: here-string thay `ls | grep -q`. Dưới `set -o pipefail`, `grep -q` thoát
+# ngay khi khớp ⇒ `ls` nhận SIGPIPE (141) ⇒ pipeline non-zero ⇒ test báo "còn sót
+# .write-probe" trong khi thực ra KHÔNG còn. Đo: 0/9600 trên thư mục nhỏ như case
+# này, nhưng 21% (2055/19200) khi thư mục có ~3000 entry ⇒ cùng một lớp lỗi.
+if grep -q 'write-probe' <<<"$(ls -a "$CASE_DIR/home/.pi/agent")"; then
   bad "case12 còn sót thư mục .write-probe trong \$HOME/.pi/agent"
 else
   ok "case12 không để lại thư mục thử trong \$HOME/.pi/agent"
@@ -540,7 +544,8 @@ if grep -qF 'đã tồn tại' "$CASE_DIR/out.log"; then
 else
   bad "case14 không log WARN về .write-probe còn sót"
 fi
-if find "$CASE_DIR/home/.pi/agent" -maxdepth 1 -name '.write-probe*' | grep -q .; then
+# HYP-335: cùng lớp SIGPIPE như trên — `find` bị đóng pipe khi grep -q khớp.
+if grep -q . <<<"$(find "$CASE_DIR/home/.pi/agent" -maxdepth 1 -name '.write-probe*')"; then
   bad "case14 còn sót thư mục .write-probe trong \$HOME/.pi/agent sau khi start"
 else
   ok "case14 không để lại .write-probe trong \$HOME/.pi/agent"

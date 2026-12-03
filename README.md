@@ -109,6 +109,21 @@ Acceptance on the real image is `runners/pi/tests/rust_toolchain_test.sh`
 holds `PI_BUILD_SLOTS=1` while building, and requires a `src/main.rs:` frame from
 both the backtrace and `gdb bt`.
 
+### Gate tests must not pipe into `grep -q`
+
+Every contract test in this repo runs under `set -o pipefail`. `printf … | grep -q`
+is a trap there: `grep -q` exits the moment it matches, `printf` gets `SIGPIPE`
+(141), and **pipefail** makes the whole pipeline report failure although grep
+matched. In a `has`-style assertion that is a flaky false FAIL (measured 13/120
+runs with 20 processes in parallel, 6/3000 sequential on this file's 7 KB
+payload). In a `lacks`-style assertion — one that asserts the pattern is *absent* —
+it is worse: the banned pattern is reported as absent and **a real violation
+turns the gate green** (measured 4/1000 on the HYP-319 mutant, 8/1000 by CTO).
+The fix is a here-string, which has no writer process to lose: `grep -qE -- "$pat" <<<"$var"`.
+`runners/pi/tests/pipefail_grep_guard.sh` (in CI) fails if the pattern returns to
+any contract test. It catches that shape only — not every race, and not `SIGPIPE`
+hidden inside a helper function.
+
 ## TTS (text → audio)
 
 Offline text-to-speech at `/usr/local/bin/tts`. No network, no API key, no GPU:
