@@ -821,24 +821,55 @@ rejected, see §11 below). Never `chmod 777`:
 # 1. read the claim name for the ordinal (pattern: <claimTemplate>-multica-agent-<n>)
 kubectl -n multica get pvc | grep multica-agent-<n>
 
-# 2. stop the pod so the RWO volume is free, then fix ownership of the subPath
-kubectl -n multica delete pod multica-agent-<n>
+# 2. record the node that holds the volume — a ReadWriteOnce volume can only be
+#    mounted on that one node, so the job must be pinned there
+NODE=$(kubectl -n multica get pod multica-agent-<n> -o jsonpath='{.spec.nodeName}')
+
+# 3. fix ownership of the subPath from a job pinned to that same node, alongside the pod
 kubectl -n multica run pvc-owner-fix --rm -it --restart=Never \
   --image=busybox:1.36 \
-  --overrides='{"spec":{"containers":[{"name":"pvc-owner-fix","image":"busybox:1.36","command":["chown","-R","1000:1000","/mnt/pi"],
+  --overrides='{"spec":{"nodeName":"'"$NODE"'","containers":[{"name":"pvc-owner-fix","image":"busybox:1.36","command":["chown","-R","1000:1000","/mnt/pi"],
     "volumeMounts":[{"name":"data","mountPath":"/mnt"}],"securityContext":{"runAsUser":0}}],
     "volumes":[{"name":"data","persistentVolumeClaim":{"claimName":"<claim-of-step-1>"}}]}}'
 ```
 
+**Do not delete the pod to "free" the volume.** These pods belong to the
+StatefulSet (`replicas: 3`, `podManagementPolicy: Parallel`), so the controller
+recreates one within seconds — the volume never becomes free — and the
+replacement can land on a *different* node, because the manifest sets no
+`nodeSelector`/affinity. A job pinned to the old node then stays `Pending`
+until the volume lands back on that node, and nothing in this runbook would tell
+you why. `ReadWriteOnce` restricts a volume to one **node**, not to one pod:
+several pods on the *same* node may mount it at once, which is exactly what the
+job needs while the pod keeps restarting.
+
+If the job fails with `Multi-Attach error` or `volume is already used by
+pod(s)`, or stays `Pending` with an attach failure, it landed on the wrong node.
+Re-read the node in step 2 (the pod may have just been recreated elsewhere),
+delete the stale pod (`kubectl -n multica delete pod pvc-owner-fix`), and run
+step 3 again with the new value. Do not "fix" this by deleting pods of the
+StatefulSet — see the warning below.
+
 **Verify before you call it fixed — use the same probe the entrypoint uses.**
 `chown -R` succeeding is not proof; prove the directory is writable by uid 1000
 the same way the container does (a real `mkdir`, since `test -w` lies about
-mode/ACL/read-only mounts):
+mode/ACL/read-only mounts). `kubectl exec` only works against a **Running**
+container, and right after the chown the pod is normally still
+`CrashLoopBackOff` on the old ownership — it restarts by itself once the
+directory is writable, so wait for it first:
 
 ```bash
+kubectl -n multica wait --for=condition=Ready pod/multica-agent-<n> --timeout=180s
 kubectl -n multica exec multica-agent-<n> -- sh -c \
   'p=$HOME/.pi/agent/.write-check.$$; mkdir "$p" && echo WRITABLE && rmdir "$p" || echo STILL-READ-ONLY'
 ```
+
+`exec` failing with `container is waiting to start` means the pod is simply not
+Ready yet — wait longer, never read that as `STILL-READ-ONLY`. If the `wait`
+times out, the restarted container did not see the new ownership: check
+`kubectl -n multica describe pod multica-agent-<n>` (last restart reason) and
+`kubectl -n multica logs multica-agent-<n> --previous --tail=20`, then delete
+that one pod so the controller recreates it.
 
 Only `WRITABLE` means the repair held. `STILL-READ-ONLY` ⇒ the job touched the
 wrong path: re-read step 1, and confirm with
