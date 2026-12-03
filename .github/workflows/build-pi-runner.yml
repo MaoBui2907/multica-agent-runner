@@ -63,6 +63,13 @@ jobs:
         shell: bash
         run: bash runners/pi/tests/pipefail_grep_guard.sh
 
+      # HYP-335 việc 1: budget dung lượng Rust. Test này KHÔNG cần image nên nó
+      # chạy trước khi build 1–3 phút — luật "budget phải có gate" và "README
+      # phải khớp env" được kiểm ngay, không chờ `image-contract`.
+      - name: Rust size budget — luật so sánh + README khớp env
+        shell: bash
+        run: bash runners/pi/tests/rust_size_budget_test.sh
+
   # Nghiệm thu AC3 của HYP-108 trên IMAGE THẬT: biến từ file mount (Secret
   # /run/secrets/env/runner.env) phải tới được env của process `daemon start`
   # trong container, uid 1000 đọc được file 0440, và MULTICA_SERVER_URL chỉ từ
@@ -72,6 +79,12 @@ jobs:
     needs: entrypoint-contract
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    # NGUỒN SỐ DUY NHẤT của budget dung lượng toolchain Rust (HYP-332 D7, HYP-335).
+    # Step đo truyền số này vào `rust_size_budget.sh`; `rust_size_budget_test.sh`
+    # assert con số trong README.md bằng đúng giá trị ở đây, nên tài liệu không
+    # trôi và không có chỗ thứ hai nào được hardcode.
+    env:
+      RUST_LIBRUST_BUDGET_MB: "750"
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -198,6 +211,19 @@ jobs:
             "du -sh /usr/local/lib/rust /usr/local/lib/rust/lib /usr/local/lib/rust/bin; \
              du -sh /usr/local/lib/rust/lib/rustlib/*/lib 2>/dev/null | tail -2; \
              dpkg-query -W -f='\${Installed-Size} \${Package}\n' gdb | sort -k2"
+
+      # HYP-335 việc 1: GATE, không chỉ in. `du -sm` = MiB, đo TRONG image,
+      # chỉ đường dẫn /usr/local/lib/rust. Toàn image (số ở step trên) vẫn được
+      # in để theo dõi nhưng KHÔNG có ngưỡng: chưa ai chốt budget cho toàn image
+      # và bịa một con số sẽ chỉ tạo độ chính xác giả. Hệ quả đã biết: `gdb`
+      # (+11.6 MiB) nằm ngoài đường dẫn này nên không được gate.
+      - name: Rust size budget — /usr/local/lib/rust không vượt ${{ env.RUST_LIBRUST_BUDGET_MB }} MiB
+        shell: bash
+        run: |
+          measured_mib=$(docker run --rm --entrypoint sh pi-runner:contract \
+            -c 'du -sm /usr/local/lib/rust | cut -f1')
+          echo "đo được: /usr/local/lib/rust = ${measured_mib} MiB (nguồn số: env RUST_LIBRUST_BUDGET_MB)"
+          bash runners/pi/tests/rust_size_budget.sh "$measured_mib" "$RUST_LIBRUST_BUDGET_MB"
 
   build:
     name: Build and push
