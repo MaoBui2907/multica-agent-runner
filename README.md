@@ -43,17 +43,37 @@ gdb -batch -ex run -ex bt --args ./target/debug/demo   # frames with file:line
 | Gated | `cargo`, `rustc` — both go through `build-gate` like `npm`/`ffmpeg` |
 | Not gated | `rustfmt`, `clippy-driver` (cheap, always spawned inside a cargo slot already) |
 | Debugger | `gdb` from apt; `rust-gdb` is its wrapper |
-| Size | ~709 MB on disk (CI `du` = 708 MB) — `bin` 71 MB (cargo 36, clippy-driver 16, rustdoc 13, rustfmt 5.4), `lib` 620 MB: `libLLVM` 199 MB, `librustc_driver` 157 MB, `rustlib/` 265 MB (std rlibs 161 MB + `rust-src` 83 MB) |
+| Size | ~709 MiB on disk (CI `du` = 708 MiB) — `bin` 71 MiB (cargo 36, clippy-driver 16, rustdoc 13, rustfmt 5.4), `lib` 620 MiB: `libLLVM` 199 MiB, `librustc_driver` 157 MiB, `rustlib/` 265 MiB (std rlibs 161 MiB + `rust-src` 83 MiB) |
 
-Size is measured, not estimated: `du -sh /usr/local/lib/rust` inside the image.
-The budget for this toolchain was **raised to 750 MB** (HYP-332 D7, decided
-2026-12-03) after measuring: keep `rust-src`, **no strip**, ship 708–711 MB as is.
-The original 500 MB budget's fallback — `strip --strip-debug` — was tried and
+Size is measured, not estimated: `du -sm /usr/local/lib/rust` inside the image,
+in **MiB** (1024-based — the unit `du -m` prints, not decimal MB).
+
+**This path is gated in CI.** The budget for the toolchain is **750 MiB**
+(HYP-332 D7, raised 2026-12-03; enforced since HYP-337) after measuring: keep
+`rust-src`, **no strip**, ship 708–711 MiB as is. `du -sm` output above 750
+fails the `image-contract` job with the real number, the threshold and the path
+in the message, so a component that grows the toolchain turns the PR red instead
+of drifting silently.
+
+The threshold lives in exactly one place — `RUST_LIBRUST_BUDGET_MB` in `env:` of
+the `image-contract` job in `.github/workflows/build-pi-runner.yml` — and
+`runners/pi/tests/rust_size_budget_test.sh` asserts it equals the number in this
+file (drift turns `entrypoint-contract` red) and mutation-checks the comparison
+itself.
+
+**Limit of the gate — read this before trusting it:** only `/usr/local/lib/rust`
+is measured. The whole image (~1415 MiB) is printed for tracking but has **no**
+threshold: no budget was ever agreed for the whole image, and picking one would
+be false precision. Consequence, measured: `gdb` (+11.6 MiB) lives outside
+`/usr/local/lib/rust`, so it is **not** covered — a component added elsewhere
+still drifts unnoticed. That is a known limitation of D7, not a bug.
+
+The original 500 MiB budget's fallback — `strip --strip-debug` — was tried and
 rejected with evidence (see *Changing the version* below): it corrupts
 `librustc_driver` (`section .rodata can't be allocated in segment 4`) and
-segfaults every tool at `--version`, for 1 MB saved. Dropping `rust-src` would
-only get to ~626 MB and lose the std sources, which costs more than 80 MB of disk
-is worth here.
+segfaults every tool at `--version`, for 1 MiB saved. Dropping `rust-src` would
+only get to ~626 MiB and lose the std sources, which costs more than 80 MiB of
+disk is worth here.
 
 `PATH` order is `gate-bin` → `/usr/local/lib/rust/bin` → the rest, and
 `/etc/profile.d/zz-pi-runner-rust.sh` **appends** the Rust `bin` for login shells
@@ -101,8 +121,8 @@ multi-arch publish job.
 
 **Do not strip** `librustc_driver-*.so`: `strip --strip-debug` cannot lay the
 file's segments out again ("section `.rodata' can't be allocated in segment 4")
-and leaves every tool segfaulting at `--version` — measured 709 MB → 708 MB for
-a broken toolchain. Stripping only `bin/*` is safe but saves ~4 MB.
+and leaves every tool segfaulting at `--version` — measured 709 MiB → 708 MiB for
+a broken toolchain. Stripping only `bin/*` is safe but saves ~4 MiB.
 
 Acceptance on the real image is `runners/pi/tests/rust_toolchain_test.sh`
 (23 assertions, `--expect-missing` negative control) — it runs as uid 1000,

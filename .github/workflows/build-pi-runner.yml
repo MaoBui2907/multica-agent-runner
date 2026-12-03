@@ -55,6 +55,24 @@ jobs:
         shell: bash
         run: bash deploy/k8s/tests/statefulset_manifest_test.sh
 
+      # HYP-337: budget dung lượng có MỘT nguồn duy nhất — env cấp job
+      # `image-contract` (`RUST_LIBRUST_BUDGET_MB`). Step đo bên dưới chỉ truyền
+      # số đo vào script, nó không hardcode số nào. Test này chạy ở job nhanh (không
+      # build image) để vi phạm lộ ra TRƯỚC khi build: nó đọc số từ env của
+      # workflow và từ README.md rồi assert bằng nhau, nên tài liệu không lệch.
+      - name: Rust size budget — logic + README/workflow cùng một số
+        shell: bash
+        run: bash runners/pi/tests/rust_size_budget_test.sh
+
+      # HYP-337: không được có `<writer> | grep -q` dưới `set -o pipefail`.
+      # `grep -q` thoát khi khớp ⇒ writer nhận SIGPIPE (141) ⇒ pipefail làm
+      # pipeline non-zero dù đã khớp: false FAIL ở `has_s`, và tệ hơn là false
+      # GREEN ở `lacks_s` (vi phạm thật bị coi là OK). Guard quét
+      # deploy/k8s/tests/*.sh + runners/pi/tests/*.sh.
+      - name: Static guard — no `printf | grep -q` under pipefail
+        shell: bash
+        run: bash runners/pi/tests/pipefail_grep_guard.sh
+
   # Nghiệm thu AC3 của HYP-108 trên IMAGE THẬT: biến từ file mount (Secret
   # /run/secrets/env/runner.env) phải tới được env của process `daemon start`
   # trong container, uid 1000 đọc được file 0440, và MULTICA_SERVER_URL chỉ từ
@@ -64,6 +82,12 @@ jobs:
     needs: entrypoint-contract
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    env:
+      # HYP-332 D7 / HYP-337: ngưỡng dung lượng toolchain Rust, MỘT nguồn duy
+      # nhất. Đơn vị MiB (1024-based, đúng đơn vị `du -m`), đo
+      # /usr/local/lib/rust TRONG image bằng `du -sm` — không phải toàn image.
+      # README.md phải ghi cùng số này; lệch là job `entrypoint-contract` đỏ.
+      RUST_LIBRUST_BUDGET_MB: "750"
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -190,6 +214,15 @@ jobs:
             "du -sh /usr/local/lib/rust /usr/local/lib/rust/lib /usr/local/lib/rust/bin; \
              du -sh /usr/local/lib/rust/lib/rustlib/*/lib 2>/dev/null | tail -2; \
              dpkg-query -W -f='\${Installed-Size} \${Package}\n' gdb | sort -k2"
+
+      # HYP-337 (D7 của HYP-332): budget MiB cho /usr/local/lib/rust, đo
+      # TRONG image bằng `du -sm` (MiB). Ngưỡng lấy từ env job — KHÔNG hardcode
+      # ở đây. Chỉ gate đúng đường dẫn này; toàn image (~1415 MiB) đã được in ở
+      # step trên để theo dõi nhưng không có ngưỡng (xem README, mục Rust).
+      - name: Gate Rust footprint — /usr/local/lib/rust trong budget MiB
+        shell: bash
+        run: |
+          bash runners/pi/tests/rust_size_budget.sh "$(docker run --rm --entrypoint sh pi-runner:contract -c 'du -sm /usr/local/lib/rust | cut -f1')" "$RUST_LIBRUST_BUDGET_MB"
 
   build:
     name: Build and push
