@@ -1,7 +1,17 @@
 # Deploying pi-runner on k3s
 
-Sample manifests live in `deploy/k8s/pi-runner.yaml`. They are a **reference
-only** — CI never applies them.
+Two manifests live in `deploy/k8s/`, both **reference only** — CI never applies
+them:
+
+| File | Object | Dùng khi nào |
+| --- | --- | --- |
+| `pi-runner-statefulset.yaml` | StatefulSet `multica-agent`, **3 replicas**, one Longhorn PVC per ordinal, 3 subPath mounts, ConfigMap `pi-models` | **Đây là object production đang chạy** (`multica-agent-0/1/2`). Đọc/ soát file này trước khi tin bất cứ điều gì về hình dạng workload. |
+| `pi-runner.yaml` | Deployment `multica-pi-runner`, 1 replica, no PVC | Dựng một runner đơn lẻ bằng tay. Không phải hình dạng production. |
+
+Section nào nói "giá trị production" thì ý là file StatefulSet. Trước HYP-320
+repo chỉ có Deployment, nên "manifest trong git" và "thứ đang chạy" là hai
+object khác nhau — đó là drift khiến lỗi quyền dưới đây không thể review bằng PR
+(xem §11).
 
 ## 1. Create the Namespace
 
@@ -78,11 +88,19 @@ The image installs **pi-bolt** `bolt-v1.3.0` as a real binary under
 `/usr/local/bin/pi -> pi-bolt`. Nothing is installed under `$HOME`, so the
 image survives `HOME` being unset or masked.
 
-Hard constraint: **never mount a volume over `/home/agent`** (or any path under
-it). That was the original failure mode: it hid the `$HOME`-dependent `pi`
-symlink chain and produced `[entrypoint] pi=MISSING`. The image also no longer
-depends on that chain, but masking `$HOME` still breaks the daemon workspace
-under `/home/agent/workspaces`.
+Hard constraint: **never mount a volume over `/home/agent` itself** (the `$HOME`
+directory). That was the original failure mode: it hid the `$HOME`-dependent `pi`
+symlink chain and produced `[entrypoint] pi=MISSING`, and it masks the daemon
+workspace. Mounting a volume *under* `$HOME` is different and is what production
+does: `pi-runner-statefulset.yaml` mounts three subPaths of one PVC at
+`/home/agent/.pi`, `/home/agent/.multica`, `/home/agent/workspaces`.
+
+SubPath mounts have one trap, and it is the root cause of HYP-319 (§11):
+`fsGroup` only applies to the **volume root**, and the kubelet creates any
+missing parent directory of a **file mount** as `root:root 0755`. So never mount
+anything — ConfigMap, Secret, PVC — **inside** `/home/agent/.pi/agent`; `pi` must
+be able to `mkdir` its lockfile there. `entrypoint.sh` creates that directory as
+uid 1000 and verifies it is writable before the daemon starts.
 
 ## 3c. Agent env file (`/run/secrets/env/runner.env`)
 
@@ -325,6 +343,39 @@ pod chưa restart sau khi Secret đổi.
 > `refreshInterval`, `rollout restart` lại, rồi chạy lại lệnh trên. Không có
 bước đổi giá trị thì bạn mới chỉ chứng minh sync một lần.
 
+## 3e. `pi-models`: model config (`models.json`, `settings.json`)
+
+Optional. Production keeps pi's model config in a ConfigMap named `pi-models`
+with two keys, `models.json` and `settings.json`. The StatefulSet mounts it at
+**`/run/pi-models`**, `readOnly`, and `entrypoint.sh` copies both files into
+`$HOME/.pi/agent` before the daemon starts.
+
+```bash
+kubectl -n multica create configmap pi-models \
+  --from-file=models.json=./models.json \
+  --from-file=settings.json=./settings.json
+```
+
+Mount it `readOnly` at `/run/pi-models` — **never at `/home/agent/.pi/agent`**.
+That path is the HYP-319 bug: a file mount there makes the kubelet create the
+directory as `root:root 0755`, and `pi` (uid 1000) can no longer `mkdir` its
+lockfile. See §11.
+
+Behaviour and limits:
+
+- **Missing mount** (no ConfigMap, `optional: true`): `WARN: pi_models /run/pi-models
+  không có — dùng model config sẵn trong image` and the container starts anyway.
+  The contract "`MULTICA_SERVER_URL` + PAT is enough to start" holds.
+- **Present**: the log says `pi_models       = /run/pi-models (2 file(s) →
+  /home/agent/.pi/agent)`. The copies belong to uid 1000 and are `chmod u+w`,
+  so pi can rewrite them; a `readOnly` ConfigMap mount could not be written.
+- **Changed ConfigMap**: kubelet updates the mounted files, but the **copy** in
+  `$HOME` is made once, at container start. A `rollout restart` is needed — and
+  that kills running tasks. Pick a quiet window.
+- Override the source path with `PI_MODELS_DIR` if you mount the ConfigMap
+  somewhere else; the entrypoint and the manifest must agree (a static test
+  asserts the default does).
+
 ## 4. Image pull Secret for private GHCR
 
 The GHCR package is private, so the kubelet needs credentials to pull it. This
@@ -386,15 +437,18 @@ Production should pin `sha-<short7>` or `vX.Y.Z`, never `latest`.
 
 ## 6. Apply and verify
 
-> **This file is not what production runs.** The live runners are three pods
-> named `multica-agent-0/1/2`, each with its own daemon identity and its own
-> runtime row; the ordinal naming implies a StatefulSet, which this file is not
-> (it describes a single-replica Deployment). Applying it as-is would create a
-> *second* workload. Until that is reconciled, apply the settings below to the
-> live workload and treat this file as the record of the values, not as the
-> object to `kubectl apply`.
+> **Production runs `deploy/k8s/pi-runner-statefulset.yaml`**, not the Deployment
+> in `pi-runner.yaml`. The live runners are three pods named
+> `multica-agent-0/1/2`, each with its own daemon identity, its own runtime row
+> and its own Longhorn PVC — an object whose shape (StatefulSet, PVC subPaths,
+> ConfigMap `pi-models`) is now recorded in git (HYP-320). Read that file, apply
+> the settings below to the live object, and keep the two in sync: it is a
+> reference (CI never applies it), so a `kubectl set env` that is not mirrored
+> there is exactly the drift §7 warns about. Applying `pi-runner.yaml` as-is
+> would create a *second*, single-replica workload — do not.
 
-Discover the live workload, then set the settings on it:
+Set the settings on the live workload and confirm the object you are editing is
+the one that owns the runner pods:
 
 ```bash
 # 1. find it — do not assume the name in this file is the live one
@@ -634,14 +688,16 @@ No docker and no root needed for the entrypoint behaviour test:
 
 ```bash
 bash -n runners/pi/entrypoint.sh
-bash runners/pi/tests/entrypoint_test.sh   # 9 behaviour cases, stubs only
+bash runners/pi/tests/entrypoint_test.sh   # behaviour + preflight pi-agent + pi-models cases, stubs only
 bash runners/pi/tests/media_toolchain_test.sh <image>              # ffmpeg gated / ffprobe not (needs docker)
 bash runners/pi/tests/media_toolchain_test.sh <image> --expect-missing  # negative control, must fail on a bare base image
 shellcheck runners/pi/entrypoint.sh runners/pi/tests/media_toolchain_test.sh
 actionlint .github/workflows/build-pi-runner.yml
 kubeconform -strict -summary deploy/k8s/pi-runner.yaml
+kubeconform -strict -summary deploy/k8s/pi-runner-statefulset.yaml
+bash deploy/k8s/tests/statefulset_manifest_test.sh  # hình dạng production + không mount vào ~/.pi/agent (thuần tĩnh + mutation)
 bash deploy/k8s/tests/infisical_manifest_test.sh   # manifests Infisical, thuần tĩnh + mutation check
-shellcheck deploy/k8s/tests/infisical_manifest_test.sh
+shellcheck deploy/k8s/tests/infisical_manifest_test.sh deploy/k8s/tests/statefulset_manifest_test.sh
 # CRD của operator không có trong default schema store — cần catalog:
 kubeconform -strict -summary \
   -schema-location default \
@@ -670,3 +726,167 @@ release tags included.
 
 If `kubeconform`/`actionlint` are unavailable, at minimum confirm the manifest
 still parses (`kubectl apply --dry-run=client -f deploy/k8s/pi-runner.yaml`).
+
+## 11. Pod start fails: `EACCES … mkdir '/home/agent/.pi/agent/trust.json.lock'`
+
+Symptom (HYP-318/319) — the container starts, then **every** `pi` invocation
+dies, discovery included, and the pod never becomes usable:
+
+```text
+pi model discovery: RPC probe failed; --list-models: exit status 1:
+EACCES: permission denied, mkdir '/home/agent/.pi/agent/trust.json.lock'
+    path: "/home/agent/.pi/agent/trust.json.lock", syscall: "mkdir", errno: -13, code: "EACCES"
+  at acquireTrustLockSync
+```
+
+**What it means:** `pi` stores its trust store in `$HOME/.pi/agent` and takes a
+lock by creating a *directory* `trust.json.lock` **inside** it. So uid 1000 needs
+**write permission on the directory itself**, not just read. In a pod
+`/home/agent/.pi` is a **subPath** of a PVC, and `fsGroup` only chowns the volume
+*root* — never the contents of a subPath. If `.pi/agent` was created by **root**
+with mode `0755`, the `mkdir` fails and this error is the only thing you see.
+
+Two ways the volume ends up like that, and one `ls` separates them:
+
+1. **(A) kubelet created it.** A ConfigMap file mount inside `.pi/agent`
+   (`models.json`, `settings.json`) makes the kubelet create the missing parent
+   directory as `root:root 0755`. Only the ordinal whose PVC did *not* already
+   have `.pi/agent` gets hit — which is why 2 of 3 pods work.
+2. **(B) the PVC still holds leftovers from an old image.** Before HYP-187
+   (`4db8056`) pi-bolt was installed with `HOME=/home/agent` as root, so `.pi`
+   itself is root-owned. That state lives on the PVC across image changes.
+
+### Diagnose (read-only, on the failing pod)
+
+```bash
+kubectl -n multica exec multica-agent-<n> -- sh -c \
+  'id; ls -ld $HOME/.pi $HOME/.pi/agent; stat -c "%U:%G %a %n" $HOME/.pi $HOME/.pi/agent; findmnt -T $HOME/.pi -o SOURCE,TARGET,FSTYPE,OPTIONS'
+```
+
+Or, from outside the pod, look at the volume instead:
+
+```bash
+kubectl -n multica get pods -o wide
+kubectl -n multica get pvc -l app.kubernetes.io/name=multica-agent
+```
+
+How to read the output:
+
+| Output | Variant | Meaning |
+| --- | --- | --- |
+| `.pi` = `root:root 0755`, **no** setgid, **no** group write | **(B)** | the PVC kept root leftovers from an old image; uid 1000 cannot even create `.pi/agent` |
+| `.pi` = `root:agent 2775` **but** `.pi/agent` = `root:root 0755` | **(A)** | kubelet created `.pi/agent` to host the ConfigMap file mount |
+| `.pi` = `root:agent 2775`, `.pi/agent` = `agent:agent 2755` | healthy | this is what a working pod looks like |
+
+`findmnt` proves the path is a subPath of the PVC (`SOURCE` = the Longhorn
+volume, `root=/pi`). The owner alone is not enough: a `dr-xr-xr-x` directory also
+loses write even when the uid matches.
+
+### Fix the pod once (you run this — it is not in the manifest)
+
+Cheapest case first. If `.pi` is writable by uid 1000 and only the `agent`
+subdirectory is missing or root-owned:
+
+```bash
+kubectl -n multica exec multica-agent-<n> -- sh -c 'mkdir -p $HOME/.pi/agent'
+kubectl -n multica delete pod multica-agent-<n>   # let the container pick it up
+```
+
+If `.pi` **itself** is root-owned, the fix has to happen on the volume, not in a
+running container. Mount that ordinal's PVC in a one-off root pod and `chown`
+only the subPath — never `chmod 777`, never a root initContainer in the
+StatefulSet (§11 below explains why that is rejected):
+
+```bash
+# 1. read the claim name for the ordinal (pattern: <claimTemplate>-multica-agent-<n>)
+kubectl -n multica get pvc | grep multica-agent-<n>
+
+# 2. stop the pod so the RWO volume is free, then fix ownership of the subPath
+kubectl -n multica delete pod multica-agent-<n>
+kubectl -n multica run pvc-owner-fix --rm -it --restart=Never \
+  --image=busybox:1.36 \
+  --overrides='{"spec":{"containers":[{"name":"pvc-owner-fix","image":"busybox:1.36","command":["chown","-R","1000:1000","/mnt/pi"],
+    "volumeMounts":[{"name":"data","mountPath":"/mnt"}],"securityContext":{"runAsUser":0}}],
+    "volumes":[{"name":"data","persistentVolumeClaim":{"claimName":"<claim-of-step-1>"}}]}}'
+```
+
+**Warnings, in order of how much they cost you:**
+
+- Deleting a pod (or `rollout restart`) **kills every task running on it**. On a
+  pod that is already CrashLooping there is nothing to lose; on a healthy pod pick
+  a quiet window. Never fix all three at once (CEO constraint on HYP-319).
+- This is a **one-time repair of contaminated data**, not the permanent fix. If
+  you only do this, the next pod that mounts the ConfigMap file into `.pi/agent`
+  recreates variant (A).
+- `chown -R` on a large workspaces tree is slow; scope it to the subPath
+  (`/mnt/pi`), not `/mnt`.
+
+### Permanent fix (in this repo, HYP-320)
+
+Two changes, and both are needed:
+
+1. **`deploy/k8s/pi-runner-statefulset.yaml`** — `pi-models` is mounted at
+   `/run/pi-models` (`readOnly`, `optional: true`), and **nothing** is mounted
+   inside `/home/agent/.pi/agent` any more. The only mounts under `$HOME` are
+   three subPaths of the pod's own PVC.
+2. **`runners/pi/entrypoint.sh`** — runs as uid 1000, creates `$HOME/.pi/agent`
+   itself, copies the two model files in, and then **proves** it can write there
+   by `mkdir`-ing a probe directory (it does not trust `test -w`). If that fails
+   it stops immediately with a one-line diagnosis instead of letting Bun print a
+   stack trace later:
+
+```text
+[entrypoint] FATAL: /home/agent/.pi/agent không ghi được bởi uid 1000 (owner=root:root mode=755) — pi sẽ chết với 'EACCES ... mkdir trust.json.lock'; sửa owner/mode của thư mục này ...
+```
+
+After upgrading the image, a healthy start logs these two lines (and nothing
+about secrets):
+
+```text
+[entrypoint] dir_writable    = /home/agent/.pi/agent (owner=agent:agent mode=755)
+[entrypoint] dir_writable    = /home/agent/.multica (owner=agent:agent mode=755)
+[entrypoint] pi_models       = /run/pi-models (2 file(s) → /home/agent/.pi/agent)
+```
+
+`WARN: pi_models /run/pi-models không có — dùng model config sẵn trong image`
+means the ConfigMap is missing or not mounted (§3e) — the pod still starts.
+
+### Before rolling out: check the two healthy pods read-only
+
+The image now fails fast on **all three** writable directories under `$HOME`
+(`.pi/agent`, `.multica`, `workspaces`), not only the one that broke in HYP-319 —
+a root-owned `.multica` would have failed `multica login` just as obscurely. So
+before rollout, confirm what the pods you are *not* fixing look like:
+
+```bash
+for n in 0 1 2; do
+  kubectl -n multica exec multica-agent-$n -- sh -c \
+    'echo "--- $(hostname)"; for d in $HOME/.pi/agent $HOME/.multica $HOME/workspaces; do stat -c "%U:%G %a %n" $d; done'
+done
+```
+
+All three must be owned by uid `1000` (`agent:agent`) and writable. If one is
+`root:root 0755`, the new image will refuse to start on that pod — fix the
+ownership first (the one-off job above), because the old image only *looked*
+healthy there.
+
+**Roll out one ordinal at a time**, so the two healthy runners keep serving:
+
+```bash
+kubectl -n multica delete pod multica-agent-2   # wait Ready, then 1, then 0
+kubectl -n multica get pods -w
+```
+
+`kubectl -n multica rollout restart statefulset/multica-agent` restarts all three
+at once — correct for a fresh install, wrong while tasks are running.
+
+### Rollback
+
+```bash
+git revert <sha-of-the-HYP-320-pr>
+kubectl -n multica rollout undo statefulset/multica-agent
+```
+
+The revert alone changes nothing on the cluster (the manifests here are
+reference-only); the `rollout undo` is what moves the live object back. Both pods
+and tasks restart — quiet window again.

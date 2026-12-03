@@ -1,0 +1,218 @@
+# Reference manifest for the workload production ACTUALLY runs (HYP-320).
+#
+# Before this file the repo only had pi-runner.yaml — a 1-replica Deployment —
+# while the live runners are the three pods `multica-agent-0/1/2`, each with its
+# own Longhorn PVC and its own daemon identity. README §6 said so in as many
+# words ("this file is not what production runs"), which meant a fix to the
+# workload shape could not be reviewed in git at all: the object was only ever in
+# the cluster. This file closes that drift for the shape that matters.
+#
+# CI never applies it (`deploy/k8s/tests/statefulset_manifest_test.sh` reads it as
+# text only). It is the source of truth for *shape*; pi-runner.yaml stays the
+# single-pod reference for someone standing a runner up by hand.
+#
+# What was measured on the live cluster for HYP-318/319 (and therefore what this
+# file must reproduce):
+#   * pod names `multica-agent-<ordinal>` (→ StatefulSet), namespace `multica`;
+#   * one PVC per ordinal, Longhorn-backed, holding three subPath directories:
+#       /pi         → /home/agent/.pi
+#       /multica    → /home/agent/.multica
+#       /workspaces → /home/agent/workspaces
+#     `fsGroup: 1000` chowns the volume ROOT only — never the contents of a
+#     subPath. That is exactly why a root-owned `.pi/agent` inside the volume
+#     survived every image change and made pi fail (HYP-319 root cause);
+#   * ConfigMap `pi-models` providing models.json/settings.json;
+#   * uid/gid 1000 everywhere, no privileged init container, no hostPath.
+#
+# What this file CANNOT know (the agent has no RBAC to read PVCs —
+# `system:serviceaccount:multica:default` → 403, see HYP-319):
+#   * the real `storage` request and `storageClassName` of the PVC. `20Gi` /
+#     `longhorn` below are placeholders: compare with
+#     `kubectl -n multica get pvc -l app.kubernetes.io/name=multica-agent` and
+#     correct them here in the same PR that touches anything else.
+#   * the live image tag: a `sha-<short7>` pin is expected in production (README
+#     §5); `latest` is here only so the file parses as-is.
+#
+# Creating the Secrets and the ConfigMap is out-of-band, see README §2, §3, §3c
+# and the new §3e ("pi-models"), and the 3-pod/one-PVC shape notes in §6.
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: multica
+---
+# Headless Service: `spec.serviceName` of a StatefulSet must name one (that is
+# what gives pods the stable `multica-agent-0.multica-agent` DNS record). Nothing
+# routes traffic to a runner — the daemon dials OUT to the Multica server — so
+# there is no port and no ClusterIP here on purpose.
+apiVersion: v1
+kind: Service
+metadata:
+  name: multica-agent
+  namespace: multica
+  labels:
+    app.kubernetes.io/name: multica-agent
+spec:
+  clusterIP: None
+  selector:
+    app.kubernetes.io/name: multica-agent
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: multica-agent
+  namespace: multica
+  labels:
+    app.kubernetes.io/name: multica-agent
+spec:
+  serviceName: multica-agent
+  replicas: 3
+  # Parallel, not OrderedReady: each ordinal owns an independent PVC and an
+  # independent daemon session, so one pod that cannot start (the HYP-319 node)
+  # must not hold the other two at bay. OrderedReady would make the failing node
+  # block rollouts of the healthy ones — the opposite of "do not disturb the two
+  # nodes that work".
+  podManagementPolicy: Parallel
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: multica-agent
+  # Per-ordinal rollout. `kubectl -n multica rollout restart` still restarts every
+  # pod and kills every running task: pick a quiet window (README §3c/§3d/§9).
+  updateStrategy:
+    type: RollingUpdate
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: multica-agent
+    spec:
+      imagePullSecrets:
+        - name: ghcr-pull
+      # uid 1000 for the process AND for the volume. fsGroup matters twice:
+      # 0440 Secret files (multica-git, runner-env) must be readable, and the
+      # Longhorn volume root gets group `1000`. It does NOT reach into a subPath
+      # (see the header) — entrypoint.sh handles that itself.
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        # Only chown the volume root when its group is not fsGroup already;
+        # otherwise every start recursively walks the workspaces tree.
+        fsGroupChangePolicy: OnRootMismatch
+      # There is deliberately NO initContainer: a root initContainer contradicts
+      # runAsNonRoot, and `chown -R` over a multi-GB workspace tree is both slow
+      # and a privilege escalation the pod does not need. The directory ownership
+      # problem is solved in entrypoint.sh, running as uid 1000 (HYP-320).
+      containers:
+        - name: pi-runner
+          # Pin sha-<short7> or vX.Y.Z in production (README §5); `latest` only so
+          # this reference file is applicable as-is for a manual trial.
+          image: ghcr.io/maobui2907/multica-agent-runner/pi:latest
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: MULTICA_SERVER_URL
+              valueFrom:
+                secretKeyRef:
+                  name: multica-runner
+                  key: MULTICA_SERVER_URL
+            # 8 x 3 pods = 24 tasks cluster-wide. See pi-runner.yaml for why 8
+            # (HYP-47/48) and why it is only safe together with PI_BUILD_SLOTS.
+            - name: MULTICA_DAEMON_MAX_CONCURRENT_TASKS
+              value: "8"
+            - name: PI_BUILD_SLOTS
+              value: "2"
+            - name: PI_BUILD_WAIT_TIMEOUT
+              value: "900"
+            - name: PI_BUILD_GATE_REAP_GRACE
+              value: "10"
+            - name: PI_MEM_BRAKE_PCT
+              value: "85"
+            - name: PI_MEM_BRAKE_METRIC
+              value: "working_set"
+          volumeMounts:
+            # Tokens stay files (entrypoint reads /run/secrets/git/multica-pat,
+            # git-credential-multica reads github-token), never env vars: they
+            # then rotate without a pod restart.
+            - name: multica-git
+              mountPath: /run/secrets/git
+              readOnly: true
+            # Shared agent env, sourced by entrypoint.sh at start (README §3c).
+            - name: runner-env
+              mountPath: /run/secrets/env
+              readOnly: true
+            # ── HYP-320 fix, part 2 ──────────────────────────────────────────
+            # pi-models is mounted at a NEUTRAL path, never inside
+            # $HOME/.pi/agent. A ConfigMap file mount makes the kubelet create
+            # the parent directory when it does not exist yet — as root:root
+            # 0755 — and pi (uid 1000) then cannot mkdir its lockfile
+            # `trust.json.lock` inside it: the HYP-319 EACCES, variant (A).
+            # entrypoint.sh copies these two files into $HOME/.pi/agent, a
+            # directory it created itself, so the kubelet never has to create it.
+            # `optional: true` keeps the contract "MULTICA_SERVER_URL + PAT is
+            # enough to start": no ConfigMap → WARN and the image defaults apply.
+            - name: pi-models
+              mountPath: /run/pi-models
+              readOnly: true
+            # ── one Longhorn PVC, three subPath mounts ───────────────────────
+            # Every path under $HOME is a subPath of the SAME claim, so the
+            # kubelet never mounts a volume over /home/agent (README §3b) and
+            # never has to create a directory inside it.
+            - name: data
+              mountPath: /home/agent/.pi
+              subPath: pi
+            - name: data
+              mountPath: /home/agent/.multica
+              subPath: multica
+            - name: data
+              mountPath: /home/agent/workspaces
+              subPath: workspaces
+          resources:
+            requests:
+              cpu: 250m
+              memory: 512Mi
+            limits:
+              cpu: "2"
+              # 3 GiB = the measured memory.max of the live pods (HYP-47). Do not
+              # raise it here alone: that is +1 GiB x 3 pods in the cluster.
+              memory: 3Gi
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+      volumes:
+        - name: multica-git
+          secret:
+            secretName: multica-git
+            defaultMode: 0440
+        # Optional: a missing Secret keeps the pod in ContainerCreating, while a
+        # missing *file* inside an existing mount only WARNs (README §3c).
+        - name: runner-env
+          secret:
+            secretName: runner-env
+            defaultMode: 0440
+        - name: pi-models
+          configMap:
+            name: pi-models
+            defaultMode: 0444
+            # Missing ConfigMap must not block the pod: pi-models is optional
+            # model config, not a startup dependency.
+            optional: true
+        # `claimName: data` is the volumeClaimTemplate name below: Kubernetes
+        # expands it to `data-multica-agent-<ordinal>`, i.e. each pod gets its
+        # own Longhorn volume. One claim, three subPath mounts (see mountPath
+        # comments) — that is the production shape.
+        - name: data
+          persistentVolumeClaim:
+            claimName: data
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        # Placeholder: read the real class/size off the live PVCs
+        # (`kubectl -n multica get pvc -l app.kubernetes.io/name=multica-agent`)
+        # and correct it here — never leave git disagreeing with the cluster.
+        storageClassName: longhorn
+        resources:
+          requests:
+            storage: 20Gi

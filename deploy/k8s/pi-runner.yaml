@@ -5,6 +5,15 @@
 # identity (that naming implies a StatefulSet, which this file is not). Treat
 # the values here as the source of truth for *settings*, not for workload shape
 # — see "Drift" in deploy/k8s/README.md before applying anything.
+#
+# Model config (`models.json`, `settings.json`) is NOT mounted here: production
+# keeps it in ConfigMap `pi-models`, and the object that actually runs production
+# is pi-runner-statefulset.yaml (HYP-320, README §3e). If you stand this
+# single-pod workload up, add the ConfigMap at `/run/pi-models` — never inside
+# `/home/agent/.pi/agent`: a file mount there makes the kubelet create that
+# directory as root:root 0755 and every `pi` call then dies with
+# `EACCES ... mkdir 'trust.json.lock'` (README §11).
+#
 # Create the Secrets out-of-band first, see deploy/k8s/README.md.
 apiVersion: v1
 kind: Namespace

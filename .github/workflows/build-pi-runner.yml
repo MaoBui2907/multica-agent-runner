@@ -47,6 +47,14 @@ jobs:
         shell: bash
         run: bash deploy/k8s/tests/infisical_manifest_test.sh
 
+      # HYP-320: lỗi EACCES mkdir 'trust.json.lock' ở node thứ 3 (HYP-319) là lỗi
+      # HÌNH DẠNG manifest (ConfigMap mount vào $HOME/.pi/agent ⇒ kubelet tạo thư
+      # mục bằng root), nên nó phải fail ở đây chứ không phải trên cluster của
+      # user. Cùng lý do với job trên: `build` needs: entrypoint-contract.
+      - name: StatefulSet manifest contract — production shape + không mount vào ~/.pi/agent
+        shell: bash
+        run: bash deploy/k8s/tests/statefulset_manifest_test.sh
+
   # Nghiệm thu AC3 của HYP-108 trên IMAGE THẬT: biến từ file mount (Secret
   # /run/secrets/env/runner.env) phải tới được env của process `daemon start`
   # trong container, uid 1000 đọc được file 0440, và MULTICA_SERVER_URL chỉ từ

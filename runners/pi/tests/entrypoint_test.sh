@@ -9,13 +9,19 @@
 set -euo pipefail
 
 REPO_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)
-ENTRYPOINT="$REPO_ROOT/runners/pi/entrypoint.sh"
+# Cho phép chạy test với bản entrypoint khác (chứng minh "đỏ trước khi fix": chạy
+# với `git show HEAD~1:runners/pi/entrypoint.sh`), mặc định là bản trong repo.
+ENTRYPOINT=${ENTRYPOINT:-$REPO_ROOT/runners/pi/entrypoint.sh}
 
 [ -f "$ENTRYPOINT" ] || { echo "FAIL: không thấy $ENTRYPOINT" >&2; exit 1; }
 
 TEST_ROOT=$(mktemp -d "${TMPDIR:-/tmp}/entrypoint-test.XXXXXX")
 FAILS=0
-cleanup() { rm -rf "$TEST_ROOT"; }
+cleanup() {
+  # Case 10/11 tạo thư mục 0555: phải mở quyền trước khi xoá cây temp.
+  chmod -R u+rwX "$TEST_ROOT" 2>/dev/null || true
+  rm -rf "$TEST_ROOT" 2>/dev/null || true
+}
 trap cleanup EXIT
 
 ok()   { printf 'PASS  %s\n' "$*"; }
@@ -109,6 +115,7 @@ new_case() {
     -e "s|^GH_TOKEN_FILE=.*|GH_TOKEN_FILE=$CASE_DIR/github-token|" \
     -e "s|^WS_ROOT=.*|WS_ROOT=$CASE_DIR/ws|" \
     -e "s|^RUNNER_ENV_FILE=.*|RUNNER_ENV_FILE=$CASE_ENV_FILE|" \
+    -e "s|^PI_MODELS_DIR=.*|PI_MODELS_DIR=$CASE_DIR/pi-models|" \
     "$ENTRYPOINT" > "$CASE_DIR/entrypoint.sh"
   chmod +x "$CASE_DIR/entrypoint.sh"
   # Bắt buộc: bốn hằng số đường dẫn phải thực sự trỏ vào temp trước khi chạy case.
@@ -116,18 +123,32 @@ new_case() {
   rewrite_ok "GH_TOKEN_FILE=$CASE_DIR/github-token"
   rewrite_ok "WS_ROOT=$CASE_DIR/ws"
   rewrite_ok "RUNNER_ENV_FILE=$CASE_ENV_FILE"
-  ok "$1: rewrite 4 hằng số đường dẫn (PAT_FILE, GH_TOKEN_FILE, WS_ROOT, RUNNER_ENV_FILE) → temp"
+  # PI_MODELS_DIR (HYP-320) là đường dẫn ĐỌC, không phải secret ⇒ rewrite mềm:
+  # bản entrypoint trước HYP-320 không có hằng này, và khi đó các case models
+  # phải FAIL (đúng mục đích "đỏ trước khi fix") chứ không nên giết cả file test.
+  if grep -qxF "PI_MODELS_DIR=$CASE_DIR/pi-models" "$CASE_DIR/entrypoint.sh"; then
+    ok "$1: rewrite 5 hằng số đường dẫn (PAT_FILE, GH_TOKEN_FILE, WS_ROOT, RUNNER_ENV_FILE, PI_MODELS_DIR) → temp"
+  else
+    printf 'NOTE  %s: entrypoint không có hằng PI_MODELS_DIR (bản trước HYP-320) — case models sẽ FAIL\n' "$1"
+    ok "$1: rewrite 4 hằng số đường dẫn (PAT_FILE, GH_TOKEN_FILE, WS_ROOT, RUNNER_ENV_FILE) → temp"
+  fi
 }
 
 # run_case [ENV=VAL ...] — chạy entrypoint trong env rỗng (env -i).
 # stdout/stderr vào $CASE_DIR/out.log, $CASE_DIR/err.log; trả lại exit code của
 # entrypoint mà không để `set -e` của test giết luôn test.
+# Test phải chạy được trên máy có /usr/local/lib/pi-runner (vd runner thật): nếu
+# không tắt, entrypoint start memory-brake thật trong background, nó ghi log vào
+# $HOME/.pi-runner của case và giữ cây temp ⇒ cleanup rm fail. Trên CI thư mục đó
+# không có nên brake không bao giờ start; tắt ở đây để hai môi trường chạy cùng
+# một đường.
 run_case() {
   local rc=0
   env -i \
     PATH="$STUB_BIN:/usr/local/bin:/usr/bin:/bin" \
     HOME="$CASE_DIR/home" \
     STUB_ARGV="$CASE_ARGV" \
+    PI_MEM_BRAKE_DISABLE=1 \
     "$@" \
     bash "$CASE_DIR/entrypoint.sh" > "$CASE_DIR/out.log" 2> "$CASE_DIR/err.log" \
     || rc=$?
@@ -196,6 +217,12 @@ else
   else
     bad "case2 không log dòng workspace"
   fi
+fi
+
+if grep -qF "WARN: pi_models" "$CASE_DIR/out.log"; then
+  ok "case2 không có /run/pi-models: WARN rồi đi tiếp (không chết)"
+else
+  bad "case2 thiếu WARN pi_models khi không có thư mục model"
 fi
 
 # ── Case 3: login fail → fail rõ ràng ───────────────────────
@@ -312,9 +339,183 @@ else
   bad "case9 MULTICA_SERVER_URL từ env file không dùng được (exit $rc)"
 fi
 
+# ── Case 10: $HOME/.pi/agent tồn tại nhưng KHÔNG ghi được → FATAL + chẩn đoán ──
+# Đây là đúng trạng thái đã làm node thứ 3 của HYP-319 chết: pi (uid 1000) cần
+# mkdir `trust.json.lock` BÊN TRONG `$HOME/.pi/agent`; thư mục do root tạo
+# (root:root 0755) ⇒ EACCES. Test chạy bằng user thường nên mô phỏng bằng 0555
+# do chính nó sở hữu — cùng một điều kiện kernel: không có quyền ghi.
+# Trên code trước HYP-320, case này PHẢI FAIL: entrypoint đi tiếp tới `daemon
+# start`, tức container "start được" rồi pi nổ ở tầng Bun.
+new_case pi-agent-not-writable
+printf 'dummy-pat-not-a-secret\n' > "$CASE_DIR/multica-pat"
+mkdir -p "$CASE_DIR/home/.pi/agent"
+chmod 0555 "$CASE_DIR/home/.pi/agent"
+rc=0
+run_case MULTICA_SERVER_URL=https://stub.invalid || rc=$?
+chmod 0755 "$CASE_DIR/home/.pi/agent" 2>/dev/null || true
+# stdout KHÔNG được có "starting daemon": lỗi phải nổ trước daemon.
+if grep -qF "starting daemon" "$CASE_DIR/out.log"; then
+  bad "case10 .pi/agent không ghi được mà entrypoint vẫn đi tới daemon (pi sẽ nổ EACCES trust.json.lock sau đó)"
+else
+  ok "case10 .pi/agent không ghi được: không đi tới daemon"
+fi
+if [ "$rc" -ne 0 ]; then
+  ok "case10 .pi/agent không ghi được: exit $rc (!= 0)"
+else
+  bad "case10 .pi/agent không ghi được: exit 0, container start rồi pi chết sau đó"
+fi
+if grep -q 'FATAL' "$CASE_DIR/err.log"; then
+  ok "case10 có dòng FATAL trên stderr"
+else
+  bad "case10 không có dòng FATAL (stderr: $(tr '\n' ' ' < "$CASE_DIR/err.log" | tail -c 300))"
+fi
+# Thông điệp phải nói ĐÚNG path — không chỉ "permission denied" chung chung.
+if grep -qF "$CASE_DIR/home/.pi/agent" "$CASE_DIR/err.log"; then
+  ok "case10 thông điệp FATAL nêu đúng đường dẫn \$HOME/.pi/agent"
+else
+  bad "case10 thông điệp FATAL không nêu đường dẫn \$HOME/.pi/agent"
+fi
+# + owner/mode, để không phải round-trip hỏi user `ls -ld`.
+if grep -qE 'owner=[^ ]+ mode=[^ )]+' "$CASE_DIR/err.log"; then
+  ok "case10 thông điệp FATAL có owner/mode ($(grep -oE 'owner=[^ ]+ mode=[^ )]+' "$CASE_DIR/err.log" | head -1))"
+else
+  bad "case10 thông điệp FATAL thiếu owner/mode"
+fi
+if grep -qF "ls -ld $CASE_DIR/home/.pi/agent" "$CASE_DIR/out.log"; then
+  ok "case10 log chẩn đoán có 'ls -ld \$HOME/.pi/agent' (owner/mode thật)"
+else
+  bad "case10 log chẩn đoán thiếu ls -ld \$HOME/.pi/agent"
+fi
+if grep -qF "uid $(id -u)" "$CASE_DIR/err.log"; then
+  ok "case10 thông điệp FATAL nêu uid đang chạy"
+else
+  bad "case10 thông điệp FATAL không nêu uid"
+fi
+if [ -s "$CASE_ARGV" ] && grep -q 'daemon start' "$CASE_ARGV"; then
+  bad "case10 stub multica nhận 'daemon start' dù preflight fail"
+else
+  ok "case10 stub multica không nhận 'daemon start'"
+fi
+
+# ── Case 11: $HOME/.pi có nhưng KHÔNG ghi được, .pi/agent chưa có → FATAL ──
+# Nhánh còn lại của preflight: chính `mkdir -p $HOME/.pi/agent` fail (kubelet
+# chưa từng tạo .pi/agent, nhưng .pi thuộc root ⇒ uid 1000 không tạo được).
+new_case pi-dir-not-writable
+printf 'dummy-pat-not-a-secret\n' > "$CASE_DIR/multica-pat"
+mkdir -p "$CASE_DIR/home/.pi"
+chmod 0555 "$CASE_DIR/home/.pi"
+rc=0
+run_case MULTICA_SERVER_URL=https://stub.invalid || rc=$?
+chmod 0755 "$CASE_DIR/home/.pi" 2>/dev/null || true
+if [ "$rc" -ne 0 ] && grep -q 'FATAL' "$CASE_DIR/err.log" && ! grep -qF "starting daemon" "$CASE_DIR/out.log"; then
+  ok "case11 .pi không ghi được: exit != 0 + FATAL + không tới daemon"
+else
+  bad "case11 .pi không ghi được: exit $rc, FATAL=$(grep -c FATAL "$CASE_DIR/err.log" || true), daemon=$(grep -c 'starting daemon' "$CASE_DIR/out.log" || true)"
+fi
+if grep -qE 'owner=[^ ]+ mode=[^ )]+' "$CASE_DIR/err.log"; then
+  ok "case11 thông điệp FATAL có owner/mode của thư mục cha"
+else
+  bad "case11 thông điệp FATAL thiếu owner/mode"
+fi
+
+# ── Case 12 (âm bản của 10): writable ⇒ đi tới daemon bình thường ──
+# Không có case này thì "preflight fail-fast" có thể đạt bằng cách die luôn.
+new_case pi-agent-writable
+printf 'dummy-pat-not-a-secret\n' > "$CASE_DIR/multica-pat"
+mkdir -p "$CASE_DIR/home/.pi/agent"
+chmod 0755 "$CASE_DIR/home/.pi/agent"
+rc=0
+run_case MULTICA_SERVER_URL=https://stub.invalid || rc=$?
+if [ "$rc" -eq 0 ] && grep -qF "starting daemon" "$CASE_DIR/out.log"; then
+  ok "case12 .pi/agent writable: exit 0 + 'starting daemon'"
+else
+  bad "case12 .pi/agent writable: exit $rc (err: $(tr '\n' ' ' < "$CASE_DIR/err.log" | tail -c 200))"
+fi
+for d in "$CASE_DIR/home/.pi/agent" "$CASE_DIR/home/.multica" "$CASE_DIR/ws"; do
+  if grep -qF "dir_writable    = $d" "$CASE_DIR/out.log"; then
+    ok "case12 log dir_writable cho ${d#"$CASE_DIR/"}"
+  else
+    bad "case12 log thiếu 'dir_writable    = $d'"
+  fi
+done
+# Thư mục thử phải được dọn: không để rác lại trong $HOME/.pi/agent.
+if ls -a "$CASE_DIR/home/.pi/agent" | grep -q 'write-probe'; then
+  bad "case12 còn sót thư mục .write-probe trong \$HOME/.pi/agent"
+else
+  ok "case12 không để lại thư mục thử trong \$HOME/.pi/agent"
+fi
+
+# ── Case 12b: $HOME/.multica không ghi được → cùng preflight, cùng FATAL ──
+# Cùng một lỗi subPath ownership: daemon ghi credential/cache ở đây, nên phải
+# fail-fast giống .pi/agent chứ không để `multica login` chết khó hiểu sau đó.
+new_case multica-dir-not-writable
+printf 'dummy-pat-not-a-secret\n' > "$CASE_DIR/multica-pat"
+mkdir -p "$CASE_DIR/home/.multica"
+chmod 0555 "$CASE_DIR/home/.multica"
+rc=0
+run_case MULTICA_SERVER_URL=https://stub.invalid || rc=$?
+chmod 0755 "$CASE_DIR/home/.multica" 2>/dev/null || true
+if [ "$rc" -ne 0 ] \
+   && grep -qF "$CASE_DIR/home/.multica không ghi được bởi uid" "$CASE_DIR/err.log" \
+   && ! grep -qF "dir_writable    = $CASE_DIR/home/.multica" "$CASE_DIR/out.log"; then
+  ok "case12b .multica không ghi được: exit != 0 + FATAL nêu đúng thư mục + uid"
+else
+  bad "case12b .multica không ghi được: exit $rc (err: $(tr '\n' ' ' < "$CASE_DIR/err.log" | tail -c 200))"
+fi
+
+# ── Case 13: ConfigMap pi-models → copy vào $HOME/.pi/agent bằng uid 1000 ──
+# Đây là fix cho biến thể (A) của HYP-319: kubelet KHÔNG còn phải tạo
+# $HOME/.pi/agent bằng root để đặt file mount; file được copy từ đường dẫn trung
+# tính (/run/pi-models) vào thư mục do uid 1000 sở hữu, và phải GHI ĐƯỢC
+# (ConfigMap 0444 readOnly, bản copy thì không).
+new_case pi-models-copy
+printf 'dummy-pat-not-a-secret\n' > "$CASE_DIR/multica-pat"
+mkdir -p "$CASE_DIR/pi-models"
+printf '{"providers":{"stub":true}}\n' > "$CASE_DIR/pi-models/models.json"
+printf '{"theme":"stub"}\n' > "$CASE_DIR/pi-models/settings.json"
+# 0444 + root-owned là hình dạng thật của file mount từ ConfigMap; test chạy
+# bằng uid 1000 nên chỉ cần đọc được (fsGroup 1000 trong production).
+chmod 0444 "$CASE_DIR/pi-models/models.json" "$CASE_DIR/pi-models/settings.json"
+rc=0
+run_case MULTICA_SERVER_URL=https://stub.invalid || rc=$?
+if [ "$rc" -eq 0 ] && grep -qF "starting daemon" "$CASE_DIR/out.log"; then
+  ok "case13 có pi-models: vẫn đi tới daemon (exit 0)"
+else
+  bad "case13 có pi-models: exit $rc"
+fi
+if grep -qF "pi_models       = $CASE_DIR/pi-models (2 file(s)" "$CASE_DIR/out.log"; then
+  ok "case13 log pi_models nêu đúng 2 file đã copy"
+else
+  bad "case13 log pi_models sai (got: $(grep -F 'pi_models' "$CASE_DIR/out.log" | tr '\n' ' '))"
+fi
+for f in models.json settings.json; do
+  if cmp -s "$CASE_DIR/pi-models/$f" "$CASE_DIR/home/.pi/agent/$f"; then
+    ok "case13 $f copy đúng nội dung vào \$HOME/.pi/agent"
+  else
+    bad "case13 $f không được copy vào \$HOME/.pi/agent"
+  fi
+  if [ -w "$CASE_DIR/home/.pi/agent/$f" ]; then
+    ok "case13 $f trong \$HOME/.pi/agent ghi được bởi uid 1000"
+  else
+    bad "case13 $f trong \$HOME/.pi/agent vẫn read-only"
+  fi
+done
+# Đảo lại: ConfigMap rỗng/không có file ⇒ WARN, không chết (tương thích ngược).
+new_case pi-models-empty
+printf 'dummy-pat-not-a-secret\n' > "$CASE_DIR/multica-pat"
+mkdir -p "$CASE_DIR/pi-models"
+rc=0
+run_case MULTICA_SERVER_URL=https://stub.invalid || rc=$?
+if [ "$rc" -eq 0 ] && grep -qF "starting daemon" "$CASE_DIR/out.log"; then
+  ok "case13b pi-models rỗng: vẫn start (không die)"
+else
+  bad "case13b pi-models rỗng làm chết container (exit $rc)"
+fi
+
+
 echo
 if [ "$FAILS" -ne 0 ]; then
   echo "RESULT: FAIL ($FAILS assertion(s) failed)" >&2
   exit 1
 fi
-echo "RESULT: PASS (4 cases + 1 best-effort case + 4 env-file cases)"
+echo "RESULT: PASS (9 behaviour/env-file cases + 4 preflight directory cases + 2 pi-models cases)"
