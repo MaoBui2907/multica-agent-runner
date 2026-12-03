@@ -49,8 +49,9 @@ spec:
         fsGroup: 1000
       containers:
         - name: pi-runner
-          # For production pin a sha-<short7> or vX.Y.Z tag instead of latest.
-          image: ghcr.io/maobui2907/multica-agent-runner/pi:latest
+          # HYP-345: pin tag bất biến (README §5) — `sha-4ad522e` verified theo
+          # `image-contract` trên đúng commit đó, chưa smoke test runtime.
+          image: ghcr.io/maobui2907/multica-agent-runner/pi:sha-4ad522e
           imagePullPolicy: IfNotPresent
           env:
             - name: MULTICA_SERVER_URL

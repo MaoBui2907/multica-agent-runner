@@ -55,6 +55,21 @@ jobs:
         shell: bash
         run: bash deploy/k8s/tests/statefulset_manifest_test.sh
 
+      # HYP-335: giá `printf … | grep -q` dưới `set -o pipefail` làm gate vừa
+      # flake (1/15, 13/120 khi máy bận) vừa có thể XANH-GIẢ một vi phạm thật
+      # (lacks_s: 8/1000 lượt trên mutant HYP-319). Guard tĩnh: pattern đó không
+      # được quay lại trong bất kỳ contract test nào.
+      - name: pipefail grep guard — printf|grep -q theo SIGPIPE không được quay lại
+        shell: bash
+        run: bash runners/pi/tests/pipefail_grep_guard.sh
+
+      # HYP-335 việc 1: budget dung lượng Rust. Test này KHÔNG cần image nên nó
+      # chạy trước khi build 1–3 phút — luật "budget phải có gate" và "README
+      # phải khớp env" được kiểm ngay, không chờ `image-contract`.
+      - name: Rust size budget — luật so sánh + README khớp env
+        shell: bash
+        run: bash runners/pi/tests/rust_size_budget_test.sh
+
   # Nghiệm thu AC3 của HYP-108 trên IMAGE THẬT: biến từ file mount (Secret
   # /run/secrets/env/runner.env) phải tới được env của process `daemon start`
   # trong container, uid 1000 đọc được file 0440, và MULTICA_SERVER_URL chỉ từ
@@ -64,6 +79,12 @@ jobs:
     needs: entrypoint-contract
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    # NGUỒN SỐ DUY NHẤT của budget dung lượng toolchain Rust (HYP-332 D7, HYP-335).
+    # Step đo truyền số này vào `rust_size_budget.sh`; `rust_size_budget_test.sh`
+    # assert con số trong README.md bằng đúng giá trị ở đây, nên tài liệu không
+    # trôi và không có chỗ thứ hai nào được hardcode.
+    env:
+      RUST_LIBRUST_BUDGET_MB: "750"
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -191,6 +212,19 @@ jobs:
              du -sh /usr/local/lib/rust/lib/rustlib/*/lib 2>/dev/null | tail -2; \
              dpkg-query -W -f='\${Installed-Size} \${Package}\n' gdb | sort -k2"
 
+      # HYP-335 việc 1: GATE, không chỉ in. `du -sm` = MiB, đo TRONG image,
+      # chỉ đường dẫn /usr/local/lib/rust. Toàn image (số ở step trên) vẫn được
+      # in để theo dõi nhưng KHÔNG có ngưỡng: chưa ai chốt budget cho toàn image
+      # và bịa một con số sẽ chỉ tạo độ chính xác giả. Hệ quả đã biết: `gdb`
+      # (+11.6 MiB) nằm ngoài đường dẫn này nên không được gate.
+      - name: Rust size budget — /usr/local/lib/rust không vượt ${{ env.RUST_LIBRUST_BUDGET_MB }} MiB
+        shell: bash
+        run: |
+          measured_mib=$(docker run --rm --entrypoint sh pi-runner:contract \
+            -c 'du -sm /usr/local/lib/rust | cut -f1')
+          echo "đo được: /usr/local/lib/rust = ${measured_mib} MiB (nguồn số: env RUST_LIBRUST_BUDGET_MB)"
+          bash runners/pi/tests/rust_size_budget.sh "$measured_mib" "$RUST_LIBRUST_BUDGET_MB"
+
   build:
     name: Build and push
     # Gate thật: cả hai contract chưa PASS thì không build/push image nào.
@@ -201,7 +235,16 @@ jobs:
     # vẫn chỉ xảy ra khi push main / tag v* / dispatch — giữ nguyên ngữ nghĩa cũ.
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # HYP-345 Việc 1: 30 → 50 phút, có cơ sở ĐO ĐƯỢC trên run 47075892229 (head
+    # 4ad522e, cold build 0 layer CACHED): job start 09:31:21 → image push XONG
+    # 10:01:12 = 29.86 min, còn ~1.5 min export cache nữa thì bị cancel ở trần
+    # 30m (10:01:21). Layer arm64 dưới QEMU là critical path (tổng 1598s / 26.6 min
+    # so với amd64 287s / 4.8 min). Vì run bị cancel ĐÚNG LÚC ghi cache export,
+    # index cache không được cập nhật ⇒ 31 blob vừa ghi thành mồ côi, cache mất
+    # trắng và lần sau lại cold. Nâng trần để lần cold đầu tiên chạy HẾT và export
+    # cache thành công; các lần publish main sau đó về 11–18 min (3 lần gần nhất:
+    # 16m43s, 18m41s, 11m43s) vì cache đã có.
+    timeout-minutes: 50
     outputs:
       digest: ${{ steps.build.outputs.digest }}
     steps:
@@ -267,10 +310,15 @@ jobs:
           provenance: false
           sbom: false
 
+  # HYP-345 Việc 2: `verify` chỉ có nghĩa khi `build` THẬT SỰ trả digest. Trước
+  # đây điều kiện chỉ là `!= pull_request`, nên khi `build` bị cancel (chạm trần
+  # timeout) output `digest` rỗng ⇒ `verify` bị SKIPPED trong im lặng và image đã
+  # publish vẫn không được smoke test — đúng run 47075892229: `latest`/`main` trỏ
+  # vào image chưa qua `verify` mà run chỉ hiện "cancelled" mơ hồ.
   verify:
     name: Verify runtime contract (${{ matrix.platform }})
     needs: build
-    if: github.event_name != 'pull_request'
+    if: github.event_name != 'pull_request' && needs.build.outputs.digest != ''
     runs-on: ubuntu-latest
     timeout-minutes: 20
     strategy:
@@ -357,3 +405,38 @@ jobs:
             --user 1000:1000 \
             --mount type=tmpfs,destination=/home/agent \
             --entrypoint sh "$IMAGE" -ec 'pi --version | grep -F "Pi-Bolt"'
+
+  # HYP-345 Việc 2 — "publish một nửa" không bao giờ được trông giống "xong".
+  # Khi `build` kết thúc mà `digest` rỗng (cancel/timeout/fail) thì image có thể đã
+  # được push dở và `verify` đã bị skip; không có job này thì run chỉ hiện
+  # "cancelled" mà không nói đúng nguyên nhân.
+  #
+  # Bắt buộc là JOB RIÊNG, không phải step cuối của `build`: job bị cancel/timeout
+  # thì không step nào sau nó chạy. `if: always()` để vẫn chạy khi `build` đỏ/bị
+  # cancel, kèm `!= pull_request` để PR (nơi `build` cố ý không chạy) không sinh
+  # đường đỏ thường trực.
+  publish-report:
+    name: Publish report — digest có thật, verify đã chạy
+    needs: build
+    if: always() && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Publish không được "một nửa"
+        shell: bash
+        env:
+          BUILD_RESULT: ${{ needs.build.result }}
+          DIGEST: ${{ needs.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          echo "build.result = ${BUILD_RESULT}"
+          echo "build.outputs.digest = '${DIGEST}'"
+          if [ "$BUILD_RESULT" != "success" ]; then
+            echo "::error::job build kết thúc với result=${BUILD_RESULT} (cần 'success') ⇒ image có thể đã publish MỘT NỬA và verify đã KHÔNG chạy." >&2
+            exit 1
+          fi
+          if [ -z "$DIGEST" ]; then
+            echo "::error::build success nhưng không trả digest ⇒ image có thể đã publish MỘT NỬA / verify không chạy." >&2
+            exit 1
+          fi
+          echo "OK: build success + digest có giá trị (${DIGEST}) ⇒ verify chạy trên đúng digest này."

@@ -105,9 +105,13 @@ spec:
       # problem is solved in entrypoint.sh, running as uid 1000 (HYP-320).
       containers:
         - name: pi-runner
-          # Pin sha-<short7> or vX.Y.Z in production (README §5); `latest` only so
-          # this reference file is applicable as-is for a manual trial.
-          image: ghcr.io/maobui2907/multica-agent-runner/pi:latest
+          # Pin sha-<short7> hoặc vX.Y.Z, KHÔNG dùng `latest` (README §5). HYP-345:
+          # `sha-4ad522e` = image publish 10:00:55Z (index sha256:46e0aa59…, đủ
+          # amd64+arm64, RUST_VERSION=1.100.1) và job `image-contract` trên đúng
+          # commit 4ad522e đã PASS. Bằng chứng là "verified theo contract", KHÔNG
+          # phải đã smoke test runtime: `verify` chưa từng chạy trên digest này,
+          # nên tag bất biến để cluster không tự trôi sang bản chưa ai kiểm.
+          image: ghcr.io/maobui2907/multica-agent-runner/pi:sha-4ad522e
           imagePullPolicy: IfNotPresent
           env:
             - name: MULTICA_SERVER_URL

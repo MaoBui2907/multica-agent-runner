@@ -43,17 +43,36 @@ gdb -batch -ex run -ex bt --args ./target/debug/demo   # frames with file:line
 | Gated | `cargo`, `rustc` — both go through `build-gate` like `npm`/`ffmpeg` |
 | Not gated | `rustfmt`, `clippy-driver` (cheap, always spawned inside a cargo slot already) |
 | Debugger | `gdb` from apt; `rust-gdb` is its wrapper |
-| Size | ~709 MB on disk (CI `du` = 708 MB) — `bin` 71 MB (cargo 36, clippy-driver 16, rustdoc 13, rustfmt 5.4), `lib` 620 MB: `libLLVM` 199 MB, `librustc_driver` 157 MB, `rustlib/` 265 MB (std rlibs 161 MB + `rust-src` 83 MB) |
+| Size | ~709 MiB on disk (CI `du` = 708 MiB) — `bin` 71 MiB (cargo 36, clippy-driver 16, rustdoc 13, rustfmt 5.4), `lib` 620 MiB: `libLLVM` 199 MiB, `librustc_driver` 157 MiB, `rustlib/` 265 MiB (std rlibs 161 MiB + `rust-src` 83 MiB) |
 
-Size is measured, not estimated: `du -sh /usr/local/lib/rust` inside the image.
-The budget for this toolchain was **raised to 750 MB** (HYP-332 D7, decided
-2026-12-03) after measuring: keep `rust-src`, **no strip**, ship 708–711 MB as is.
-The original 500 MB budget's fallback — `strip --strip-debug` — was tried and
+Size is measured, not estimated: `du -sm /usr/local/lib/rust` inside the image,
+which prints **MiB** (1024-based) — that is the unit of the budget below, not
+decimal MB.
+
+The budget for this toolchain was **raised to 750 MiB** (HYP-332 D7, decided
+2026-12-03) after measuring: keep `rust-src`, **no strip**, ship 708–711 MiB as is.
+The original 500 MiB budget's fallback — `strip --strip-debug` — was tried and
 rejected with evidence (see *Changing the version* below): it corrupts
 `librustc_driver` (`section .rodata can't be allocated in segment 4`) and
-segfaults every tool at `--version`, for 1 MB saved. Dropping `rust-src` would
-only get to ~626 MB and lose the std sources, which costs more than 80 MB of disk
+segfaults every tool at `--version`, for 1 MiB saved. Dropping `rust-src` would
+only get to ~626 MiB and lose the std sources, which costs more than 80 MiB of disk
 is worth here.
+
+**The budget is enforced, not documented** (HYP-335). CI fails when
+`du -sm /usr/local/lib/rust` exceeds it; the failure prints the measured value,
+the budget, the unit and the path, plus a GitHub `::error` annotation. The single
+source of the number is `env: RUST_LIBRUST_BUDGET_MB` on the `image-contract` job
+in `.github/workflows/build-pi-runner.yml` — no second copy exists, and
+`runners/pi/tests/rust_size_budget_test.sh` asserts this README's number equals
+that env value, so the docs cannot drift away from the gate.
+
+Scope — what the gate does **not** cover: it applies to `/usr/local/lib/rust`
+only, **not to the whole image**. No budget was ever agreed for the whole image
+(the total is printed in CI for tracking, currently ≈1415 MiB), and inventing one
+would be false precision. The known consequence: `gdb` (+11.6 MiB, apt) lives
+outside `/usr/local/lib/rust` and is therefore **not** gated. A component added
+elsewhere in the image can still grow unnoticed — that is a limit of the budget,
+not a bug in it.
 
 `PATH` order is `gate-bin` → `/usr/local/lib/rust/bin` → the rest, and
 `/etc/profile.d/zz-pi-runner-rust.sh` **appends** the Rust `bin` for login shells
@@ -107,7 +126,26 @@ a broken toolchain. Stripping only `bin/*` is safe but saves ~4 MB.
 Acceptance on the real image is `runners/pi/tests/rust_toolchain_test.sh`
 (23 assertions, `--expect-missing` negative control) — it runs as uid 1000,
 holds `PI_BUILD_SLOTS=1` while building, and requires a `src/main.rs:` frame from
-both the backtrace and `gdb bt`.
+both the backtrace and `gdb bt`. The size gate itself is
+`runners/pi/tests/rust_size_budget.sh <measured_mib> [budget_mib]` (exit 0 under
+budget, 1 over, 2 on a broken measurement — a failed `du` must never look like a
+pass), with its behaviour test `rust_size_budget_test.sh` in the fast
+`entrypoint-contract` job so a violation shows up before the image is built.
+
+### Gate tests must not pipe into `grep -q`
+
+Every contract test in this repo runs under `set -o pipefail`. `printf … | grep -q`
+is a trap there: `grep -q` exits the moment it matches, `printf` gets `SIGPIPE`
+(141), and **pipefail** makes the whole pipeline report failure although grep
+matched. In a `has`-style assertion that is a flaky false FAIL (measured 13/120
+runs with 20 processes in parallel, 6/3000 sequential on this file's 7 KB
+payload). In a `lacks`-style assertion — one that asserts the pattern is *absent* —
+it is worse: the banned pattern is reported as absent and **a real violation
+turns the gate green** (measured 4/1000 on the HYP-319 mutant, 8/1000 by CTO).
+The fix is a here-string, which has no writer process to lose: `grep -qE -- "$pat" <<<"$var"`.
+`runners/pi/tests/pipefail_grep_guard.sh` (in CI) fails if the pattern returns to
+any contract test. It catches that shape only — not every race, and not `SIGPIPE`
+hidden inside a helper function.
 
 ## TTS (text → audio)
 

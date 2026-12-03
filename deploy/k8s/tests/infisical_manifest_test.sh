@@ -95,7 +95,9 @@ if [ "$data_key_count" = "1" ]; then
 else
   bad "template.data có $data_key_count key, cần đúng 1 (chỉ runner.env)"
 fi
-if printf '%s\n' "$data_keys" | grep -qE '^[[:space:]]*runner\.env:[[:space:]]*\|'; then
+# HYP-335: here-string, không `printf | grep -q` — dưới `set -o pipefail` SIGPIPE
+# (141) vào printf làm cả pipeline non-zero dù grep đã khớp ⇒ false FAIL.
+if grep -qE '^[[:space:]]*runner\.env:[[:space:]]*\|' <<<"$data_keys"; then
   ok "key duy nhất là runner.env (block scalar) — khớp tên file pi-runner.yaml mount"
 else
   bad "key duy nhất không phải 'runner.env: |' (got: $(printf '%s' "$data_keys" | tr '\n' ' '))"
@@ -243,10 +245,11 @@ if [ "$KUBECONFORM_CHECK" = "1" ]; then
       -schema-location default \
       -schema-location 'https://raw.githubusercontent.com/datreeio/CRDs-catalog/main/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json' \
       "$MANIFEST" 2>&1) && kc_rc=0 || kc_rc=$?
-    if [ "$kc_rc" = "0" ] && printf '%s' "$kc_out" | grep -q 'Invalid: 0'; then
-      ok "kubeconform -strict: $(printf '%s' "$kc_out" | grep -oE 'Valid: [0-9]+, Invalid: [0-9]+.*')"
+    # HYP-335: here-string (xem ghi chú ở mục template.data).
+    if [ "$kc_rc" = "0" ] && grep -q 'Invalid: 0' <<<"$kc_out"; then
+      ok "kubeconform -strict: $(grep -oE 'Valid: [0-9]+, Invalid: [0-9]+.*' <<<"$kc_out")"
     else
-      bad "kubeconform -strict thất bại (rc=$kc_rc): $(printf '%s' "$kc_out" | tail -3 | tr '\n' ' ')"
+      bad "kubeconform -strict thất bại (rc=$kc_rc): $(tail -3 <<<"$kc_out" | tr '\n' ' ')"
     fi
   else
     echo "SKIP  kubeconform không có trên PATH — bỏ qua kiểm schema CRD"
