@@ -89,7 +89,22 @@ else
 fi
 
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/image-contract.XXXXXX")
-cleanup() { rm -rf "$TMP"; }
+# Case6 bind-mounts a $HOME into the container, so entrypoint.sh (uid 1000 IN the
+# container) writes files into $TMP. On a CI runner the test runs as a DIFFERENT
+# uid, which cannot delete them: `rm: cannot remove '…/router-classifier.ts':
+# Permission denied` failed the job AFTER every assertion had passed. Sweep with
+# the image's root first (it can write into the bind mount), then fall back to the
+# normal path so this works without docker too.
+cleanup() {
+  if command -v docker >/dev/null 2>&1 \
+     && docker image inspect "$IMAGE" >/dev/null 2>&1; then
+    docker run --rm --user 0:0 --entrypoint sh \
+      --mount "type=bind,src=$TMP,dst=/sweep" \
+      "$IMAGE" -c 'rm -rf /sweep/* /sweep/.[!.]*' >/dev/null 2>&1 || true
+  fi
+  chmod -R u+rwX "$TMP" 2>/dev/null || true
+  rm -rf "$TMP" 2>/dev/null || true
+}
 trap cleanup EXIT
 
 # ── stub PATH (chỉ argv + marker, không network) ────────────
