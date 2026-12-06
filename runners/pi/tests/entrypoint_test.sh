@@ -568,8 +568,22 @@ new_case classifier-extension-copy
 printf 'dummy-pat-not-a-secret\n' > "$CASE_DIR/multica-pat"
 mkdir -p "$CASE_DIR/image-pi-extensions"
 printf 'export default function () {}\n' > "$CASE_DIR/image-pi-extensions/router-classifier.ts"
-# 0644 root-owned là hình dạng thật trong image (COPY --chmod=0644).
+# Hình dạng THẬT của image sau HYP-389: thư mục `0755`, file `0644`. Đặt mode
+# TƯỜNG MINH, không phó mặc `mkdir -p` (mode phụ thuộc umask của máy chạy test).
+# Trước đây case này để thư mục 0755 do `mkdir -p` và chỉ chmod FILE, nên nó dựng
+# đúng hình dạng TÌNH CỜ chứ không phải có chủ ý — và bản thân nó không chứng
+# minh được rằng bit `x` của thư mục là thứ quyết định. Cặp case15 (0755 ⇒ copy
+# được) ↔ case15g (0644 ⇒ không copy được) mới là phép thử của tính chất đó.
+chmod 0755 "$CASE_DIR/image-pi-extensions"
 chmod 0644 "$CASE_DIR/image-pi-extensions/router-classifier.ts"
+# Tiền đề: uid hiện tại phải traverse được thư mục — nếu không, case này không
+# còn là "hình dạng đúng" và phần PASS bên dưới sẽ vô nghĩa.
+if [ "$(stat -c '%a' "$CASE_DIR/image-pi-extensions")" = 755 ] \
+   && [ -f "$CASE_DIR/image-pi-extensions/router-classifier.ts" ]; then
+  ok "case15 tiền đề: thư mục nguồn 0755 + file 0644 = hình dạng thật của image"
+else
+  bad "case15 tiền đề sai: mode thư mục nguồn không phải 0755 hoặc không stat được file"
+fi
 rc=0
 run_case MULTICA_SERVER_URL=https://stub.invalid || rc=$?
 if [ "$rc" -eq 0 ] && grep -qF "starting daemon" "$CASE_DIR/out.log"; then
@@ -712,18 +726,26 @@ else
   bad "case15f log pi_extensions sai khi nguồn rỗng"
 fi
 
-# ── Case 15g: nguồn engine TỒN TẠI nhưng không traverse được → phải nói đúng nguyên nhân ──
-# Đây là đúng hình dạng lỗi đã làm job `image-contract` đỏ ở vòng trước:
+# ── Case 15g: nguồn engine 0644 (mất bit x) → KHÔNG copy được, phải nói đúng nguyên nhân ──
+# Đây là đúng hình dạng lỗi đã làm job `image-contract` đỏ ở vòng đầu:
 # `COPY --chmod=0644 pi-extensions/` áp 0644 cho cả THƯ MỤC đích ⇒ mất bit `x`
 # (search). Glob `*.ts` VẪN khớp tên (còn bit `r` để list), nhưng `[ -f "$f" ]`
 # trên từng entry trả false vì stat con cần quyền đi qua thư mục ⇒ engine không
 # bao giờ được cài. Container vẫn start (đúng contract), nhưng nếu chỉ log
 # "0 file(s)" thì người đọc tưởng "chưa cấu hình" trong khi thực ra image sai
 # mode. Case này khẳng định entrypoint chỉ tên đúng nguyên nhân đó.
+#
+# CẶP ĐỐI CHỨNG với case15 (ngay đầu block): cùng một engine, cùng một file,
+# chỉ khác mode của THƯ MỤC. case15 (0755) ⇒ `1 file(s)` + copy được;
+# case15g (0644) ⇒ `0 file(s)` + KHÔNG copy được. Đó là phép thử duy nhất chứng
+# minh "bit `x` của thư mục là thứ quyết định" — thứ mà ba lớp test cũ đều bỏ
+# sót vì case15 chỉ chmod FILE và để `mkdir -p` tự chọn mode thư mục.
 new_case classifier-source-not-traversable
 printf 'dummy-pat-not-a-secret\n' > "$CASE_DIR/multica-pat"
 mkdir -p "$CASE_DIR/image-pi-extensions"
 printf '// engine\nexport default () => {};\n' > "$CASE_DIR/image-pi-extensions/router-classifier.ts"
+chmod 0644 "$CASE_DIR/image-pi-extensions/router-classifier.ts"
+# ĐÚNG mode mà `COPY --chmod=0644` sinh ra cho thư mục đích.
 chmod 0644 "$CASE_DIR/image-pi-extensions"
 # Tiền đề của case: chạy bằng uid 1000 thì thư mục này thật sự không dùng được.
 # Nếu chạy bằng root (CAP_DAC_OVERRIDE) thì case sẽ vô nghĩa ⇒ nói rõ ra.
@@ -747,12 +769,63 @@ else
 fi
 if [ "$(id -u)" != "0" ]; then
   if [ -e "$CASE_DIR/home/.pi/agent/extensions/router-classifier.ts" ]; then
-    bad "case15g vẫn copy được engine từ thư mục không traverse được (phép thử vô nghĩa)"
+    bad "case15g vẫn copy được engine từ thư mục 0644 (phép thử vô nghĩa)"
   else
-    ok "case15g không copy được engine (đúng thực tế: stat con EACCES)"
+    ok "case15g không copy được engine từ thư mục 0644 (stat con EACCES) — đối chứng với case15"
+  fi
+  # Đối chứng ngược lại trong CÙNG một máy/id: đổi đúng một bit (x của thư mục)
+  # là engine copy được. Nếu đoạn này cũng fail thì kết luận "0644 hỏng" ở trên
+  # không chứng minh được gì (có thể hỏng vì lý do khác).
+  chmod 0755 "$CASE_DIR/image-pi-extensions"
+  new_case classifier-source-now-traversable
+  printf 'dummy-pat-not-a-secret\n' > "$CASE_DIR/multica-pat"
+  mkdir -p "$CASE_DIR/image-pi-extensions"
+  printf '// engine\nexport default () => {};\n' > "$CASE_DIR/image-pi-extensions/router-classifier.ts"
+  chmod 0755 "$CASE_DIR/image-pi-extensions"
+  chmod 0644 "$CASE_DIR/image-pi-extensions/router-classifier.ts"
+  rc=0
+  run_case MULTICA_SERVER_URL=https://stub.invalid || rc=$?
+  if [ "$rc" -eq 0 ] \
+     && [ -f "$CASE_DIR/home/.pi/agent/extensions/router-classifier.ts" ]; then
+    ok "case15g đối chứng: cùng file, thư mục 0755 ⇒ copy được (chỉ đổi bit x)"
+  else
+    bad "case15g đối chứng thất bại: thư mục 0755 mà vẫn không copy được (exit $rc)"
   fi
 fi
 chmod 0755 "$CASE_DIR/image-pi-extensions" 2>/dev/null || true
+
+# ── Case 15h: chốt bất biến của DOCKERFILE, không chỉ của entrypoint ──
+# Ba lớp test cũ đều xanh trong khi image hỏng, vì mỗi lớp nhìn một chỗ khác:
+# entrypoint_test chỉ thấy mode của thư mục do CHÍNH NÓ dựng (qua PI_EXTENSIONS_SRC),
+# classifier_extension_test chỉ kiểm logic engine, còn assertion trong Dockerfile
+# chạy bằng root. Không lớp nào canh câu "Dockerfile phải tạo thư mục 0755".
+# Case này đọc thẳng Dockerfile — không cần docker, không cần image — nên lỗi
+# 0644 quay lại là đỏ ngay ở đây, kể cả trên máy không build được image.
+DK="$REPO_ROOT/runners/pi/Dockerfile"
+if grep -qE '^COPY --chmod=0755 pi-extensions/' "$DK"; then
+  ok "case15h Dockerfile: thư mục engine COPY bằng --chmod=0755 (traverse được bởi uid 1000)"
+else
+  bad "case15h Dockerfile: thư mục engine KHÔNG dùng --chmod=0755 — 0644 làm mất bit x ⇒ engine không bao giờ được cài"
+fi
+# `.ts` không cần +x, và KHÔNG được để 0755 cho tất cả: phải có bước hạ quyền file.
+# `-e` bắt buộc: pattern bắt đầu bằng `-`, không có nó grep hiểu là option và
+# trả "không khớp" ⇒ guard đỏ oan (đã bị đúng một lần khi viết case này).
+if grep -qE -e "-name '\*\.ts' -exec chmod 0644" "$DK"; then
+  ok "case15h Dockerfile: file .ts được hạ về 0644 (không cấp +x cho code)"
+else
+  bad "case15h Dockerfile: thiếu bước chmod 0644 cho *.ts sau khi COPY 0755"
+fi
+# Assertion trong Dockerfile phải chạy bằng uid 1000: root bỏ qua kiểm tra quyền.
+# GIỚI HẠN nói rõ: đây là guard TĨNH trên mặt chữ — nó bắt việc XOÁ khối
+# `setpriv`, nhưng không bắt được một mutation tinh vi kiểu `true setpriv …`
+# (chuỗi vẫn còn). Thứ bắt được đúng loại đó là lần chạy thật trong
+# `image_contract_test.sh` (case5/case6 trên image, bằng uid 1000). Nêu ra để
+# không ai đọc guard này thành "đã chứng minh assertion chạy đúng identity".
+if grep -qE 'setpriv --reuid=1000' "$DK"; then
+  ok "case15h Dockerfile: assertion engine chạy bằng uid 1000 (root sẽ xanh-giả)"
+else
+  bad "case15h Dockerfile: assertion engine chạy bằng root ⇒ xanh-giả với thư mục 0644"
+fi
 
 
 echo
@@ -760,4 +833,4 @@ if [ "$FAILS" -ne 0 ]; then
   echo "RESULT: FAIL ($FAILS assertion(s) failed)" >&2
   exit 1
 fi
-echo "RESULT: PASS (9 behaviour/env-file cases + 4 preflight directory cases + 1 probe-collision case + 2 pi-models cases + 7 classifier-extension cases)"
+echo "RESULT: PASS (9 behaviour/env-file cases + 4 preflight directory cases + 1 probe-collision case + 2 pi-models cases + 8 classifier-extension cases)"
