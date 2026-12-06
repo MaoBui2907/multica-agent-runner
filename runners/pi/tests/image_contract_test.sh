@@ -322,8 +322,19 @@ fi
 # có engine, tức đúng trạng thái của bug vòng 1), nên nó là assertion cuối cùng
 # đỏ sau khi sửa mode.
 new_case classifier-absent
+# Bind-mount một $HOME của host vào container: bản copy chỉ tồn tại trong
+# writable layer của container, mà `--rm` xoá nó ngay khi entrypoint thoát. Không
+# mount thì assertion "engine thật sự nằm trong $HOME/.pi/agent/extensions"
+# không quan sát được — chính là lỗi xanh-đỏ sai của assertion tôi viết lần đầu
+# (nó test một đường dẫn trên HOST sau khi container đã chết). 0777 vì entrypoint
+# chạy bằng uid 1000 trong container, không phải user của CI.
+mkdir -p "$CASE_DIR/home"
+chmod 0777 "$CASE_DIR/home"
 rc=0
-run_image "$CASE_DIR" - -e MULTICA_SERVER_URL=https://stub.invalid || rc=$?
+run_image "$CASE_DIR" - \
+  -e MULTICA_SERVER_URL=https://stub.invalid \
+  --mount "type=bind,src=$CASE_DIR/home,dst=/home/agent" \
+  || rc=$?
 assert_exit0 "$rc" "case6 không ConfigMap: exit 0"
 if grep -qF "starting daemon" "$CASE_DIR/out/stdout.log"; then
   ok "case6 không ConfigMap: vẫn tới daemon start"
@@ -346,9 +357,17 @@ else
   ok "case6 không WARN pi_extensions (image có engine ⇒ không có gì để cảnh báo)"
 fi
 if [ -f "$CASE_DIR/home/.pi/agent/extensions/router-classifier.ts" ]; then
-  ok "case6 engine thật sự nằm trong \$HOME/.pi/agent/extensions của container"
+  ok "case6 engine thật sự nằm trong \$HOME/.pi/agent/extensions (quan sát trên host qua bind mount)"
 else
   bad "case6 engine không có trong \$HOME/.pi/agent/extensions — Pi sẽ không load được extension"
+fi
+# Nội dung phải là engine thật, không phải file rỗng: chứng minh copy nguyên vẹn
+# và nó khớp đúng file trong repo (một chiều, không phải "có file là xong").
+if cmp -s "$REPO_ROOT/runners/pi/pi-extensions/router-classifier.ts" \
+          "$CASE_DIR/home/.pi/agent/extensions/router-classifier.ts"; then
+  ok "case6 engine copy nguyên byte (khớp runners/pi/pi-extensions/router-classifier.ts)"
+else
+  bad "case6 engine trong \$HOME khác bản trong repo (copy hỏng/rỗng)"
 fi
 
 echo
