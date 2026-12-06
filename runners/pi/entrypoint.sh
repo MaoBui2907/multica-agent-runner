@@ -216,6 +216,15 @@ if [ -d "$PI_EXTENSIONS_SRC" ]; then
       fi
     done
     log "pi_extensions   = $PI_EXTENSIONS_SRC ($pi_ext_installed file(s) → $PI_AGENT_DIR/extensions)"
+    # Thư mục tồn tại nhưng KHÔNG traverse được là lỗi image, không phải "chưa
+    # cấu hình": `COPY --chmod=0644 <dir>/` áp 0644 cho cả thư mục đích ⇒ mất bit
+    # `x` (search) ⇒ glob `*.ts` vẫn khớp tên nhưng `[ -f "$f" ]` trên từng entry
+    # trả false (EACCES khi stat con) ⇒ extension không bao giờ được cài mà không
+    # có lỗi nào. Đây đúng là lỗi đã làm `image-contract` đỏ ở HYP-389. Nói thẳng
+    # nguyên nhân thay vì log "0 file(s)" như một trạng thái bình thường.
+    if [ "$pi_ext_installed" -eq 0 ] && [ ! -x "$PI_EXTENSIONS_SRC" ]; then
+      log "WARN: $PI_EXTENSIONS_SRC không traverse được (thiếu bit x, $(pi_owner_mode "$PI_EXTENSIONS_SRC" 2>/dev/null || echo 'mode=?')) — image sai mode thư mục, classifier sẽ không có engine"
+    fi
   else
     log "WARN: không tạo được $PI_AGENT_DIR/extensions — classifier sẽ không có engine (runtime vẫn chạy)"
   fi

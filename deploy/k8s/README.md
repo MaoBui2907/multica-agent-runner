@@ -393,6 +393,13 @@ Adding, removing or repricing a model is therefore a ConfigMap edit plus a
 `$HOME` in the image: `/home/agent/.pi` is a subPath of the PVC, so an image file
 placed there would be shadowed by the volume.
 
+The directory holding the engine must stay **traversable** (`0755`):
+`COPY --chmod=<X> <dir>/ <dst>/` applies `<X>` to the directory itself too, and a
+`0644` directory loses the search bit, so the entrypoint's `[ -f … ]` check fails
+for every file and the engine is silently never installed. `image_contract_test.sh`
+asserts this statically (no docker needed) and again as uid 1000 on the built
+image — that is the bug the first CI run of this feature caught.
+
 **1. Add the key to the ConfigMap.** Start from
 [`runners/pi/classifiers.example.json`](../../runners/pi/classifiers.example.json)
 (it is a sample, not production config):

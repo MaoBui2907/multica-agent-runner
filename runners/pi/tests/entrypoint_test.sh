@@ -712,10 +712,52 @@ else
   bad "case15f log pi_extensions sai khi nguồn rỗng"
 fi
 
+# ── Case 15g: nguồn engine TỒN TẠI nhưng không traverse được → phải nói đúng nguyên nhân ──
+# Đây là đúng hình dạng lỗi đã làm job `image-contract` đỏ ở vòng trước:
+# `COPY --chmod=0644 pi-extensions/` áp 0644 cho cả THƯ MỤC đích ⇒ mất bit `x`
+# (search). Glob `*.ts` VẪN khớp tên (còn bit `r` để list), nhưng `[ -f "$f" ]`
+# trên từng entry trả false vì stat con cần quyền đi qua thư mục ⇒ engine không
+# bao giờ được cài. Container vẫn start (đúng contract), nhưng nếu chỉ log
+# "0 file(s)" thì người đọc tưởng "chưa cấu hình" trong khi thực ra image sai
+# mode. Case này khẳng định entrypoint chỉ tên đúng nguyên nhân đó.
+new_case classifier-source-not-traversable
+printf 'dummy-pat-not-a-secret\n' > "$CASE_DIR/multica-pat"
+mkdir -p "$CASE_DIR/image-pi-extensions"
+printf '// engine\nexport default () => {};\n' > "$CASE_DIR/image-pi-extensions/router-classifier.ts"
+chmod 0644 "$CASE_DIR/image-pi-extensions"
+# Tiền đề của case: chạy bằng uid 1000 thì thư mục này thật sự không dùng được.
+# Nếu chạy bằng root (CAP_DAC_OVERRIDE) thì case sẽ vô nghĩa ⇒ nói rõ ra.
+if [ -f "$CASE_DIR/image-pi-extensions/router-classifier.ts" ] \
+   && [ "$(id -u)" != "0" ]; then
+  bad "case15g tiền đề sai: uid $(id -u) vẫn stat được file trong thư mục 0644"
+elif [ "$(id -u)" = "0" ]; then
+  printf 'NOTE  case15g chạy bằng root ⇒ không mô phỏng được thiếu bit x; chỉ kiểm nhánh log\n'
+fi
+rc=0
+run_case MULTICA_SERVER_URL=https://stub.invalid || rc=$?
+if [ "$rc" -eq 0 ] && grep -qF "starting daemon" "$CASE_DIR/out.log"; then
+  ok "case15g nguồn engine không traverse được: vẫn start (exit 0)"
+else
+  bad "case15g nguồn engine không traverse được làm chết container (exit $rc)"
+fi
+if grep -qF 'không traverse được' "$CASE_DIR/out.log"; then
+  ok "case15g log nêu đúng nguyên nhân (thiếu bit x của thư mục), không chỉ '0 file(s)'"
+else
+  bad "case15g im lặng/không rõ nguyên nhân khi thư mục nguồn thiếu bit x (log: $(grep -F 'pi_extensions' "$CASE_DIR/out.log" | tr '\n' ' '))"
+fi
+if [ "$(id -u)" != "0" ]; then
+  if [ -e "$CASE_DIR/home/.pi/agent/extensions/router-classifier.ts" ]; then
+    bad "case15g vẫn copy được engine từ thư mục không traverse được (phép thử vô nghĩa)"
+  else
+    ok "case15g không copy được engine (đúng thực tế: stat con EACCES)"
+  fi
+fi
+chmod 0755 "$CASE_DIR/image-pi-extensions" 2>/dev/null || true
+
 
 echo
 if [ "$FAILS" -ne 0 ]; then
   echo "RESULT: FAIL ($FAILS assertion(s) failed)" >&2
   exit 1
 fi
-echo "RESULT: PASS (9 behaviour/env-file cases + 4 preflight directory cases + 1 probe-collision case + 2 pi-models cases + 6 classifier-extension cases)"
+echo "RESULT: PASS (9 behaviour/env-file cases + 4 preflight directory cases + 1 probe-collision case + 2 pi-models cases + 7 classifier-extension cases)"

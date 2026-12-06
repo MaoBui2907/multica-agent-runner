@@ -40,6 +40,31 @@ if grep -qE '^[[:space:]]*mountPath: /run/secrets/env$' "$MANIFEST"; then
 else
   bad "manifest không có dòng mountPath: /run/secrets/env (test mount vào $ENV_DST sẽ lạc)"
 fi
+
+# ── Classifier engine: quyền của thư mục bake (HYP-389) ──────
+# `COPY --chmod=X <dir>/ <dst>/` áp X cho MỌI entry, kể cả thư mục đích. Với
+# `--chmod=0644` thư mục mất bit `x` ⇒ uid 1000 không `stat`/`list`/traverse
+# được, `$dir/*.ts` không khớp gì và extension KHÔNG BAO GIỜ được cài — trong
+# khi mọi phép thử chạy bằng root vẫn xanh (root đọc được file 0000). Đây đúng
+# là lỗi đã làm job `image-contract` đỏ trên CI lần đầu. Guard tĩnh: không cần
+# docker, đỏ ngay khi ai đó quay lại `--chmod=0644` cho thư mục engine.
+DOCKERFILE="$REPO_ROOT/runners/pi/Dockerfile"
+if grep -qE '^COPY --chmod=0755 pi-extensions/[[:space:]]' "$DOCKERFILE"; then
+  ok "Dockerfile: COPY thư mục pi-extensions/ dùng --chmod=0755 (thư mục phải traverse được)"
+else
+  bad "Dockerfile: COPY pi-extensions/ không dùng --chmod=0755 — mode 0644 cho THƯ MỤC làm uid 1000 không đọc được engine"
+fi
+# Bit `x` của thư mục là thứ quyết định; `--chmod` trên một glob file thì không.
+if grep -qE '^COPY .*-extensions/\*?\.ts' "$DOCKERFILE"; then
+  bad "Dockerfile: COPY glob *.ts cho engine — dùng dạng thư mục + chmod tường minh để mode thư mục kiểm được"
+else
+  ok "Dockerfile: engine copy theo thư mục (mode kiểm được bằng một dòng)"
+fi
+if grep -qE 'setpriv --reuid=1000' "$DOCKERFILE"; then
+  ok "Dockerfile: build-time assertion chạy bằng uid 1000 (không xanh-giả như root)"
+else
+  bad "Dockerfile: thiếu assertion bằng uid 1000 cho đường dẫn engine (root luôn đọc được ⇒ xanh-giả)"
+fi
 if grep -qE '^RUNNER_ENV_FILE="\$\{RUNNER_ENV_FILE:-/run/secrets/env/runner\.env\}"$' "$ENTRYPOINT"; then
   ok "entrypoint default RUNNER_ENV_FILE khớp mount /run/secrets/env/runner.env (neo cả dòng)"
 else
