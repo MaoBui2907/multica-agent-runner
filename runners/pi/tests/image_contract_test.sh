@@ -314,7 +314,13 @@ else
   ok "case5 có engine: không cảnh báo oan 'thiếu engine'"
 fi
 
-# ── 6. Thiếu ConfigMap ⇒ WARN, runtime vẫn start (contract cũ giữ nguyên) ──
+# ── 6. Thiếu ConfigMap ⇒ WARN pi_models, nhưng ENGINE vẫn được cài ──
+# Hai nửa là độc lập (yêu cầu của plan: "extension load được khi classifiers.json
+# thiếu"). Không ConfigMap ⇒ không có classifiers.json, nhưng engine đã bake
+# trong image nên VẪN phải copy + KHÔNG được WARN về pi_extensions. Assertion cũ
+# ở đây đòi `WARN: pi_extensions` — sai về hành vi (nó chỉ đúng khi image không
+# có engine, tức đúng trạng thái của bug vòng 1), nên nó là assertion cuối cùng
+# đỏ sau khi sửa mode.
 new_case classifier-absent
 rc=0
 run_image "$CASE_DIR" - -e MULTICA_SERVER_URL=https://stub.invalid || rc=$?
@@ -324,10 +330,25 @@ if grep -qF "starting daemon" "$CASE_DIR/out/stdout.log"; then
 else
   bad "case6 không ConfigMap: không tới daemon start"
 fi
-if grep -qF 'WARN: pi_extensions' "$CASE_DIR/out/stdout.log"; then
-  ok "case6 log có WARN pi_extensions (không im lặng)"
+if grep -qF 'WARN: pi_models' "$CASE_DIR/out/stdout.log"; then
+  ok "case6 không ConfigMap: có WARN pi_models (đúng phần thiếu)"
 else
-  bad "case6 không log WARN pi_extensions"
+  bad "case6 không ConfigMap: thiếu WARN pi_models"
+fi
+if grep -qF "pi_extensions   = /usr/local/lib/pi-runner/pi-extensions (1 file(s)" "$CASE_DIR/out/stdout.log"; then
+  ok "case6 không ConfigMap: engine VẪN được cài (1 file) — hai nửa độc lập"
+else
+  bad "case6 không ConfigMap: engine không được cài ('$(grep -F 'pi_extensions' "$CASE_DIR/out/stdout.log" | tr '\n' ' ')')"
+fi
+if grep -qF 'WARN: pi_extensions' "$CASE_DIR/out/stdout.log"; then
+  bad "case6 WARN pi_extensions xuất hiện dù image có engine (cảnh báo oan, làm nhiễu log vận hành)"
+else
+  ok "case6 không WARN pi_extensions (image có engine ⇒ không có gì để cảnh báo)"
+fi
+if [ -f "$CASE_DIR/home/.pi/agent/extensions/router-classifier.ts" ]; then
+  ok "case6 engine thật sự nằm trong \$HOME/.pi/agent/extensions của container"
+else
+  bad "case6 engine không có trong \$HOME/.pi/agent/extensions — Pi sẽ không load được extension"
 fi
 
 echo
