@@ -228,6 +228,25 @@ COPY --chmod=0755 build-gate memory-brake  /usr/local/lib/pi-runner/
 COPY --chmod=0644 slot-record.sh           /usr/local/lib/pi-runner/
 COPY --chmod=0755 test-build-gate.sh gate-profile.sh /usr/local/lib/pi-runner/
 COPY --chmod=0755 verify-runner.sh         /usr/local/lib/pi-runner/verify-runner
+# ── classifier engine (HYP-389) ────────────────────────────
+# The extension is CODE, so it ships in the image (reviewed, versioned) — but it
+# lands OUTSIDE $HOME: /home/agent/.pi is a subPath of the PVC in production, so
+# anything the image puts there is shadowed by the volume. `entrypoint.sh` (block
+# 0d) copies these files into $HOME/.pi/agent/extensions/ as uid 1000, which is
+# the location Pi auto-discovers. The config (classifiers.json) is NOT here: it is
+# a ConfigMap key, so adding or repricing a model needs no image rebuild.
+COPY --chmod=0755 pi-extensions/           /usr/local/lib/pi-runner/pi-extensions/
+# `--chmod` applies to EVERY entry a COPY produces, directories included. Copying
+# the folder with 0644 therefore creates the directory itself as `drw-r--r--`:
+# the `r` bit survives, so `*`/`*.ts` still expands, but the missing `x` (search)
+# bit makes every `stat` on a child fail — `[ -f "$f" ]` is false for the real
+# file, the entrypoint counts `0 file(s)` and the extension is never installed.
+# Root bypasses that check (CAP_DAC_OVERRIDE), which is why a build-time
+# `test -r` running as root stayed green while CI's uid-1000 test failed.
+# Measured on this class of bug: dir 644 ⇒ `listdir` ok but `stat` on the child
+# = EACCES; dir 755 ⇒ stat ok. Keep the directory traversable, files read-only.
+RUN set -eux; \
+    find /usr/local/lib/pi-runner/pi-extensions -type f -name '*.ts' -exec chmod 0644 {} +
 # /etc/profile overwrites PATH in this image, which would drop the gate for
 # login shells (`bash -lc`). Re-prepend it there too.
 COPY --chmod=0644 gate-profile.sh          /etc/profile.d/zz-pi-runner-gate.sh
@@ -376,7 +395,36 @@ RUN set -eux; \
     # /home/agent, which uid 1000 could then not write at runtime.
     env HOME=/tmp/gate-build-test /usr/local/lib/pi-runner/test-build-gate.sh; \
     rm -rf /tmp/gate-build-test; \
-    test ! -e /home/agent/.pi-runner
+    test ! -e /home/agent/.pi-runner; \
+    # ── classifier engine (HYP-389) ──
+    # The tests above do not need the extension to load; these assertions do: the
+    # engine must exist outside $HOME (readable by uid 1000 at runtime), and
+    # nothing may be baked into $HOME/.pi — that path is a subPath of the PVC in
+    # production, so files there are shadowed by the volume and only mislead.
+    # `test -r` is NOT a usable assertion here: this RUN is root, and root
+    # bypasses the permission check (CAP_DAC_OVERRIDE). The runtime runs as uid
+    # 1000, so the property that decides whether the extension can be installed
+    # is the mode of the directory (search bit ⇒ stat/traversal of children)
+    # plus the mode of the file. Assert those numbers, which is exactly what
+    # broke: a 0644 *directory* was unreadable for uid 1000 while every root-run
+    # check passed.
+    ENGINE_DIR=/usr/local/lib/pi-runner/pi-extensions; \
+    test "$(stat -c '%a' "$ENGINE_DIR")" = 755; \
+    test "$(stat -c '%U:%G' "$ENGINE_DIR")" = root:root; \
+    test -f "$ENGINE_DIR/router-classifier.ts"; \
+    test "$(stat -c '%a' "$ENGINE_DIR/router-classifier.ts")" = 644; \
+    # Belt and braces: the same lookup the entrypoint does, executed as uid 1000
+    # (the real runtime identity). `setpriv` ships in util-linux; if a future base
+    # image drops it the mode assertions above still stand, so say so instead of
+    # failing the build for a missing helper.
+    if command -v setpriv >/dev/null 2>&1; then \
+      setpriv --reuid=1000 --regid=1000 --clear-groups \
+        sh -c "test -n \"\$(find '$ENGINE_DIR' -maxdepth 1 -name '*.ts' -print -quit)\" && test -r '$ENGINE_DIR/router-classifier.ts'"; \
+    else \
+      echo 'note: setpriv không có — chỉ kiểm mode bit cho đường dẫn engine'; \
+    fi; \
+    test ! -e /home/agent/.pi/extensions; \
+    test ! -e /home/agent/.pi
 
 USER agent
 

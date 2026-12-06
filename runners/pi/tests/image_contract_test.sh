@@ -40,6 +40,31 @@ if grep -qE '^[[:space:]]*mountPath: /run/secrets/env$' "$MANIFEST"; then
 else
   bad "manifest không có dòng mountPath: /run/secrets/env (test mount vào $ENV_DST sẽ lạc)"
 fi
+
+# ── Classifier engine: quyền của thư mục bake (HYP-389) ──────
+# `COPY --chmod=X <dir>/ <dst>/` áp X cho MỌI entry, kể cả thư mục đích. Với
+# `--chmod=0644` thư mục mất bit `x` ⇒ uid 1000 không `stat`/`list`/traverse
+# được, `$dir/*.ts` không khớp gì và extension KHÔNG BAO GIỜ được cài — trong
+# khi mọi phép thử chạy bằng root vẫn xanh (root đọc được file 0000). Đây đúng
+# là lỗi đã làm job `image-contract` đỏ trên CI lần đầu. Guard tĩnh: không cần
+# docker, đỏ ngay khi ai đó quay lại `--chmod=0644` cho thư mục engine.
+DOCKERFILE="$REPO_ROOT/runners/pi/Dockerfile"
+if grep -qE '^COPY --chmod=0755 pi-extensions/[[:space:]]' "$DOCKERFILE"; then
+  ok "Dockerfile: COPY thư mục pi-extensions/ dùng --chmod=0755 (thư mục phải traverse được)"
+else
+  bad "Dockerfile: COPY pi-extensions/ không dùng --chmod=0755 — mode 0644 cho THƯ MỤC làm uid 1000 không đọc được engine"
+fi
+# Bit `x` của thư mục là thứ quyết định; `--chmod` trên một glob file thì không.
+if grep -qE '^COPY .*-extensions/\*?\.ts' "$DOCKERFILE"; then
+  bad "Dockerfile: COPY glob *.ts cho engine — dùng dạng thư mục + chmod tường minh để mode thư mục kiểm được"
+else
+  ok "Dockerfile: engine copy theo thư mục (mode kiểm được bằng một dòng)"
+fi
+if grep -qE 'setpriv --reuid=1000' "$DOCKERFILE"; then
+  ok "Dockerfile: build-time assertion chạy bằng uid 1000 (không xanh-giả như root)"
+else
+  bad "Dockerfile: thiếu assertion bằng uid 1000 cho đường dẫn engine (root luôn đọc được ⇒ xanh-giả)"
+fi
 if grep -qE '^RUNNER_ENV_FILE="\$\{RUNNER_ENV_FILE:-/run/secrets/env/runner\.env\}"$' "$ENTRYPOINT"; then
   ok "entrypoint default RUNNER_ENV_FILE khớp mount /run/secrets/env/runner.env (neo cả dòng)"
 else
@@ -64,7 +89,22 @@ else
 fi
 
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/image-contract.XXXXXX")
-cleanup() { rm -rf "$TMP"; }
+# Case6 bind-mounts a $HOME into the container, so entrypoint.sh (uid 1000 IN the
+# container) writes files into $TMP. On a CI runner the test runs as a DIFFERENT
+# uid, which cannot delete them: `rm: cannot remove '…/router-classifier.ts':
+# Permission denied` failed the job AFTER every assertion had passed. Sweep with
+# the image's root first (it can write into the bind mount), then fall back to the
+# normal path so this works without docker too.
+cleanup() {
+  if command -v docker >/dev/null 2>&1 \
+     && docker image inspect "$IMAGE" >/dev/null 2>&1; then
+    docker run --rm --user 0:0 --entrypoint sh \
+      --mount "type=bind,src=$TMP,dst=/sweep" \
+      "$IMAGE" -c 'rm -rf /sweep/* /sweep/.[!.]*' >/dev/null 2>&1 || true
+  fi
+  chmod -R u+rwX "$TMP" 2>/dev/null || true
+  rm -rf "$TMP" 2>/dev/null || true
+}
 trap cleanup EXIT
 
 # ── stub PATH (chỉ argv + marker, không network) ────────────
@@ -230,6 +270,119 @@ if grep -qF "starting daemon" "$CASE_DIR/out/stdout.log"; then
   ok "case4 MULTICA_SERVER_URL từ file đủ để start"
 else
   bad "case4 MULTICA_SERVER_URL từ file không dùng được"
+fi
+
+# ── 5. Classifier engine (HYP-389) — file bake ngoài $HOME, copy được bằng uid 1000 ──
+# Hai điều chỉ image thật mới trả lời được: (a) engine có trong image ở đường
+# NGOÀI $HOME không (nếu ở trong $HOME thì PVC che mất), (b) entrypoint copy nó
+# vào $HOME/.pi/agent/extensions được bằng uid 1000 không. Không cần mạng: chỉ
+# cần ConfigMap giả cho classifiers.json.
+if docker run --rm --user 1000:1000 --entrypoint sh "$IMAGE" \
+     -c 'test -r /usr/local/lib/pi-runner/pi-extensions/router-classifier.ts' >/dev/null 2>&1; then
+  ok "case5 engine classifier có trong image và uid 1000 đọc được"
+else
+  bad "case5 image không có /usr/local/lib/pi-runner/pi-extensions/router-classifier.ts đọc được bởi uid 1000"
+fi
+# Đây là bất biến hình dạng image: /home/agent/.pi là subPath của PVC, nên file
+# bake ở đó KHÔNG bao giờ tới runtime — nó chỉ làm người đọc tin sai.
+if docker run --rm --entrypoint sh "$IMAGE" -c 'test ! -e /home/agent/.pi' >/dev/null 2>&1; then
+  ok "case5 image không bake gì vào \$HOME/.pi (file ở đó sẽ bị PVC che)"
+else
+  bad "case5 image có /home/agent/.pi — nội dung bake ở đó bị volume che, và đây là đúng lớp lỗi HYP-319"
+fi
+
+new_case classifier-models
+mkdir -p "$CASE_DIR/models"
+printf '%s\n' '{"providers":{"router-classifier":{"baseUrl":"https://router.invalid/v1","apiKey":"$ROUTER_API_KEY","models":[{"id":"openrouter/x/y","contextWindow":1000,"cost":{"input":1,"output":0}}]}}}' \
+  > "$CASE_DIR/models/classifiers.json"
+printf '%s\n' '{"defaultTools":["+codemode"]}' > "$CASE_DIR/models/settings.json"
+chmod -R a+rX "$CASE_DIR/models"
+# Mount ConfigMap giả vào ĐÚNG đường trung tính của production (/run/pi-models).
+rc=0
+run_image "$CASE_DIR" - \
+  -e MULTICA_SERVER_URL=https://stub.invalid \
+  -e PI_MODELS_DIR=/run/pi-models \
+  --mount "type=bind,src=$CASE_DIR/models,dst=/run/pi-models,readonly" \
+  || rc=$?
+assert_exit0 "$rc" "case5 có classifier config: exit 0"
+if grep -qF "pi_extensions   = /usr/local/lib/pi-runner/pi-extensions (1 file(s)" "$CASE_DIR/out/stdout.log"; then
+  ok "case5 entrypoint copy 1 file extension vào \$HOME/.pi/agent/extensions"
+else
+  bad "case5 log pi_extensions sai ('$(grep -F 'pi_extensions' "$CASE_DIR/out/stdout.log" | tr '\n' ' ')')"
+fi
+if docker run --rm --entrypoint sh "$IMAGE" -c "test -f /home/agent/.pi/agent/extensions/router-classifier.ts" >/dev/null 2>&1; then
+  bad "case5 extension nằm trong \$HOME của container — phép thử copy vô nghĩa (image không được bake ở đó)"
+fi
+if grep -qF "pi_models       = /run/pi-models (2 file(s)" "$CASE_DIR/out/stdout.log"; then
+  ok "case5 entrypoint copy classifiers.json + settings.json từ ConfigMap giả"
+else
+  bad "case5 log pi_models sai ('$(grep -F 'pi_models' "$CASE_DIR/out/stdout.log" | tr '\n' ' ')')"
+fi
+if grep -qF 'THIẾU "defaultTools"' "$CASE_DIR/out/stdout.log"; then
+  bad "case5 WARN +codemode xuất hiện dù settings.json có +codemode"
+else
+  ok "case5 settings.json có +codemode: không WARN oan"
+fi
+if grep -qF 'classifier sẽ không hoạt động' "$CASE_DIR/out/stdout.log"; then
+  bad "case5 cảnh báo 'thiếu engine' xuất hiện dù image có engine"
+else
+  ok "case5 có engine: không cảnh báo oan 'thiếu engine'"
+fi
+
+# ── 6. Thiếu ConfigMap ⇒ WARN pi_models, nhưng ENGINE vẫn được cài ──
+# Hai nửa là độc lập (yêu cầu của plan: "extension load được khi classifiers.json
+# thiếu"). Không ConfigMap ⇒ không có classifiers.json, nhưng engine đã bake
+# trong image nên VẪN phải copy + KHÔNG được WARN về pi_extensions. Assertion cũ
+# ở đây đòi `WARN: pi_extensions` — sai về hành vi (nó chỉ đúng khi image không
+# có engine, tức đúng trạng thái của bug vòng 1), nên nó là assertion cuối cùng
+# đỏ sau khi sửa mode.
+new_case classifier-absent
+# Bind-mount một $HOME của host vào container: bản copy chỉ tồn tại trong
+# writable layer của container, mà `--rm` xoá nó ngay khi entrypoint thoát. Không
+# mount thì assertion "engine thật sự nằm trong $HOME/.pi/agent/extensions"
+# không quan sát được — chính là lỗi xanh-đỏ sai của assertion tôi viết lần đầu
+# (nó test một đường dẫn trên HOST sau khi container đã chết). 0777 vì entrypoint
+# chạy bằng uid 1000 trong container, không phải user của CI.
+mkdir -p "$CASE_DIR/home"
+chmod 0777 "$CASE_DIR/home"
+rc=0
+run_image "$CASE_DIR" - \
+  -e MULTICA_SERVER_URL=https://stub.invalid \
+  --mount "type=bind,src=$CASE_DIR/home,dst=/home/agent" \
+  || rc=$?
+assert_exit0 "$rc" "case6 không ConfigMap: exit 0"
+if grep -qF "starting daemon" "$CASE_DIR/out/stdout.log"; then
+  ok "case6 không ConfigMap: vẫn tới daemon start"
+else
+  bad "case6 không ConfigMap: không tới daemon start"
+fi
+if grep -qF 'WARN: pi_models' "$CASE_DIR/out/stdout.log"; then
+  ok "case6 không ConfigMap: có WARN pi_models (đúng phần thiếu)"
+else
+  bad "case6 không ConfigMap: thiếu WARN pi_models"
+fi
+if grep -qF "pi_extensions   = /usr/local/lib/pi-runner/pi-extensions (1 file(s)" "$CASE_DIR/out/stdout.log"; then
+  ok "case6 không ConfigMap: engine VẪN được cài (1 file) — hai nửa độc lập"
+else
+  bad "case6 không ConfigMap: engine không được cài ('$(grep -F 'pi_extensions' "$CASE_DIR/out/stdout.log" | tr '\n' ' ')')"
+fi
+if grep -qF 'WARN: pi_extensions' "$CASE_DIR/out/stdout.log"; then
+  bad "case6 WARN pi_extensions xuất hiện dù image có engine (cảnh báo oan, làm nhiễu log vận hành)"
+else
+  ok "case6 không WARN pi_extensions (image có engine ⇒ không có gì để cảnh báo)"
+fi
+if [ -f "$CASE_DIR/home/.pi/agent/extensions/router-classifier.ts" ]; then
+  ok "case6 engine thật sự nằm trong \$HOME/.pi/agent/extensions (quan sát trên host qua bind mount)"
+else
+  bad "case6 engine không có trong \$HOME/.pi/agent/extensions — Pi sẽ không load được extension"
+fi
+# Nội dung phải là engine thật, không phải file rỗng: chứng minh copy nguyên vẹn
+# và nó khớp đúng file trong repo (một chiều, không phải "có file là xong").
+if cmp -s "$REPO_ROOT/runners/pi/pi-extensions/router-classifier.ts" \
+          "$CASE_DIR/home/.pi/agent/extensions/router-classifier.ts"; then
+  ok "case6 engine copy nguyên byte (khớp runners/pi/pi-extensions/router-classifier.ts)"
+else
+  bad "case6 engine trong \$HOME khác bản trong repo (copy hỏng/rỗng)"
 fi
 
 echo

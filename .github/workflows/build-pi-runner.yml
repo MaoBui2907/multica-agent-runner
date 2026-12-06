@@ -40,6 +40,16 @@ jobs:
         shell: bash
         run: bash runners/pi/tests/entrypoint_test.sh
 
+      # HYP-389: engine của classifier (extension .ts) là CODE, nên nó được kiểm ở
+      # đây chứ không phải trên cluster. Test chạy hoàn toàn offline (`fetch` được
+      # inject, fixture theo wire đã probe ở HYP-365) vì CI không có ROUTER_API_KEY
+      # — và không được có secret trong CI của repo này. Lớp "load bằng pi thật"
+      # tự SKIP khi máy không có `pi` (runner GitHub không cài Pi), nên step này
+      # không thể đỏ vì thiếu binary.
+      - name: Classifier engine — offline behaviour (fail-closed, wire bool→noul, cắt state)
+        shell: bash
+        run: bash runners/pi/tests/classifier_extension_test.sh
+
       # HYP-207: guard `MULTICA_` trong template Infisical là thứ duy nhất ngăn
       # key từ Infisical phá task token của mọi run. Mất guard ⇒ fail ở đây ⇒
       # `build` (needs: entrypoint-contract) không publish image.

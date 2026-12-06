@@ -1,0 +1,36 @@
+{
+  "_comment": [
+    "MẪU — không phải config production. Copy sang ConfigMap `pi-models` (key `classifiers.json`),",
+    "hoặc mount ở /run/pi-models để entrypoint copy vào $HOME/.pi/agent/classifiers.json.",
+    "Thêm/đổi model = sửa file này + `kubectl rollout restart`; KHÔNG cần build lại image.",
+    "apiKey chỉ được là tham chiếu env ($ROUTER_API_KEY) — không bao giờ dán key thật vào đây.",
+    "Model id PHẢI giữ prefix provider (openrouter/…): router chọn credential theo tiền tố.",
+    "jev cho quyết định gate; clef-flash rẻ hơn nhưng đã đo là cho qua diff có API key cứng 8/8 lần — chỉ dùng để phân loại rẻ, không dùng cho gate."
+  ],
+  "providers": {
+    "router-classifier": {
+      "name": "Router System One",
+      "baseUrl": "https://router.maobui.com/v1",
+      "endpoint": "/systemone",
+      "apiKey": "$ROUTER_API_KEY",
+      "wire": {
+        "questionTypeMap": { "bool": "noul" },
+        "answerTypeMap": { "noul": "bool" }
+      },
+      "models": [
+        {
+          "id": "openrouter/typesafe/jev-1.14",
+          "name": "Jev 1.14 (router)",
+          "contextWindow": 262144,
+          "cost": { "input": 0.042, "output": 0, "cacheRead": 0, "cacheWrite": 0 }
+        },
+        {
+          "id": "openrouter/cloudflare/clef-flash",
+          "name": "Clef Flash (router)",
+          "contextWindow": 262144,
+          "cost": { "input": 0.019, "output": 0, "cacheRead": 0, "cacheWrite": 0 }
+        }
+      ]
+    }
+  }
+}
