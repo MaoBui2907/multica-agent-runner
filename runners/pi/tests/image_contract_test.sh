@@ -232,6 +232,79 @@ else
   bad "case4 MULTICA_SERVER_URL từ file không dùng được"
 fi
 
+# ── 5. Classifier engine (HYP-389) — file bake ngoài $HOME, copy được bằng uid 1000 ──
+# Hai điều chỉ image thật mới trả lời được: (a) engine có trong image ở đường
+# NGOÀI $HOME không (nếu ở trong $HOME thì PVC che mất), (b) entrypoint copy nó
+# vào $HOME/.pi/agent/extensions được bằng uid 1000 không. Không cần mạng: chỉ
+# cần ConfigMap giả cho classifiers.json.
+if docker run --rm --user 1000:1000 --entrypoint sh "$IMAGE" \
+     -c 'test -r /usr/local/lib/pi-runner/pi-extensions/router-classifier.ts' >/dev/null 2>&1; then
+  ok "case5 engine classifier có trong image và uid 1000 đọc được"
+else
+  bad "case5 image không có /usr/local/lib/pi-runner/pi-extensions/router-classifier.ts đọc được bởi uid 1000"
+fi
+# Đây là bất biến hình dạng image: /home/agent/.pi là subPath của PVC, nên file
+# bake ở đó KHÔNG bao giờ tới runtime — nó chỉ làm người đọc tin sai.
+if docker run --rm --entrypoint sh "$IMAGE" -c 'test ! -e /home/agent/.pi' >/dev/null 2>&1; then
+  ok "case5 image không bake gì vào \$HOME/.pi (file ở đó sẽ bị PVC che)"
+else
+  bad "case5 image có /home/agent/.pi — nội dung bake ở đó bị volume che, và đây là đúng lớp lỗi HYP-319"
+fi
+
+new_case classifier-models
+mkdir -p "$CASE_DIR/models"
+printf '%s\n' '{"providers":{"router-classifier":{"baseUrl":"https://router.invalid/v1","apiKey":"$ROUTER_API_KEY","models":[{"id":"openrouter/x/y","contextWindow":1000,"cost":{"input":1,"output":0}}]}}}' \
+  > "$CASE_DIR/models/classifiers.json"
+printf '%s\n' '{"defaultTools":["+codemode"]}' > "$CASE_DIR/models/settings.json"
+chmod -R a+rX "$CASE_DIR/models"
+# Mount ConfigMap giả vào ĐÚNG đường trung tính của production (/run/pi-models).
+rc=0
+run_image "$CASE_DIR" - \
+  -e MULTICA_SERVER_URL=https://stub.invalid \
+  -e PI_MODELS_DIR=/run/pi-models \
+  --mount "type=bind,src=$CASE_DIR/models,dst=/run/pi-models,readonly" \
+  || rc=$?
+assert_exit0 "$rc" "case5 có classifier config: exit 0"
+if grep -qF "pi_extensions   = /usr/local/lib/pi-runner/pi-extensions (1 file(s)" "$CASE_DIR/out/stdout.log"; then
+  ok "case5 entrypoint copy 1 file extension vào \$HOME/.pi/agent/extensions"
+else
+  bad "case5 log pi_extensions sai ('$(grep -F 'pi_extensions' "$CASE_DIR/out/stdout.log" | tr '\n' ' ')')"
+fi
+if docker run --rm --entrypoint sh "$IMAGE" -c "test -f /home/agent/.pi/agent/extensions/router-classifier.ts" >/dev/null 2>&1; then
+  bad "case5 extension nằm trong \$HOME của container — phép thử copy vô nghĩa (image không được bake ở đó)"
+fi
+if grep -qF "pi_models       = /run/pi-models (2 file(s)" "$CASE_DIR/out/stdout.log"; then
+  ok "case5 entrypoint copy classifiers.json + settings.json từ ConfigMap giả"
+else
+  bad "case5 log pi_models sai ('$(grep -F 'pi_models' "$CASE_DIR/out/stdout.log" | tr '\n' ' ')')"
+fi
+if grep -qF 'THIẾU "defaultTools"' "$CASE_DIR/out/stdout.log"; then
+  bad "case5 WARN +codemode xuất hiện dù settings.json có +codemode"
+else
+  ok "case5 settings.json có +codemode: không WARN oan"
+fi
+if grep -qF 'classifier sẽ không hoạt động' "$CASE_DIR/out/stdout.log"; then
+  bad "case5 cảnh báo 'thiếu engine' xuất hiện dù image có engine"
+else
+  ok "case5 có engine: không cảnh báo oan 'thiếu engine'"
+fi
+
+# ── 6. Thiếu ConfigMap ⇒ WARN, runtime vẫn start (contract cũ giữ nguyên) ──
+new_case classifier-absent
+rc=0
+run_image "$CASE_DIR" - -e MULTICA_SERVER_URL=https://stub.invalid || rc=$?
+assert_exit0 "$rc" "case6 không ConfigMap: exit 0"
+if grep -qF "starting daemon" "$CASE_DIR/out/stdout.log"; then
+  ok "case6 không ConfigMap: vẫn tới daemon start"
+else
+  bad "case6 không ConfigMap: không tới daemon start"
+fi
+if grep -qF 'WARN: pi_extensions' "$CASE_DIR/out/stdout.log"; then
+  ok "case6 log có WARN pi_extensions (không im lặng)"
+else
+  bad "case6 không log WARN pi_extensions"
+fi
+
 echo
 if [ "$FAILS" -ne 0 ]; then
   echo "IMAGE-CONTRACT: FAIL ($FAILS assertion(s) failed)" >&2

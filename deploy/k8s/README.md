@@ -376,6 +376,122 @@ Behaviour and limits:
   somewhere else; the entrypoint and the manifest must agree (a static test
   asserts the default does).
 
+### 3e-1. Classifier models (`classifiers.json`) — HYP-389
+
+Optional, and independent of the two files above. A **classifier** (System One
+`/v1/systemone`: jev, clef-flash) answers typed questions about JSON state —
+`pass`/`rework`, `bool`, `score` — instead of chatting. Pi only reads classifiers
+from an extension, never from `models.json`, so this feature is two halves:
+
+| Half | Where it lives | Who changes it |
+| --- | --- | --- |
+| engine (`router-classifier.ts`) | **in the image**, `/usr/local/lib/pi-runner/pi-extensions/`; `entrypoint.sh` copies it to `$HOME/.pi/agent/extensions/` | a PR in this repo |
+| config (`classifiers.json`) | **ConfigMap** `pi-models`, key `classifiers.json` | you, by editing JSON |
+
+Adding, removing or repricing a model is therefore a ConfigMap edit plus a
+`rollout restart` — **no image rebuild**. The extension is deliberately outside
+`$HOME` in the image: `/home/agent/.pi` is a subPath of the PVC, so an image file
+placed there would be shadowed by the volume.
+
+**1. Add the key to the ConfigMap.** Start from
+[`runners/pi/classifiers.example.json`](../../runners/pi/classifiers.example.json)
+(it is a sample, not production config):
+
+```bash
+kubectl -n multica create configmap pi-models \
+  --from-file=models.json=./models.json \
+  --from-file=settings.json=./settings.json \
+  --from-file=classifiers.json=./classifiers.json \
+  --dry-run=client -o yaml | kubectl apply -f -
+```
+
+Rules the engine enforces, and the warnings it prints when you break them:
+
+- `providers.<name>.baseUrl` is required; `endpoint` defaults to `/systemone`.
+- `apiKey` must be an env reference (`"$ROUTER_API_KEY"`), never a literal key.
+  The value is resolved **at call time** from the runner env file (§3c), so
+  rotating it needs no rebuild — only a pod restart.
+- Every `models[]` entry needs `id`, `contextWindow` and `cost.input`/`cost.output`.
+  A model missing one is skipped on its own, with a WARN; the other models still
+  register.
+- The `id` keeps its provider prefix (`openrouter/typesafe/jev-1.14`). The router
+  picks credentials by prefix: `typesafe/jev-1.14` answers
+  `400 No credentials for provider: typesafe`.
+- A provider must **not** be named `openrouter`: Pi would strip that prefix from
+  the model id. Such a provider is refused with a WARN.
+- `wire.questionTypeMap` / `wire.answerTypeMap` translate Pi's question/answer
+  types to the service's. `bool → noul` is **required** for System One; without
+  it the service answers `400 invalid_union`. Omit `wire` for a passthrough.
+- `.ts`/JSON syntax errors, a missing `providers` object or a broken provider do
+  not stop the container: each is a WARN in the log and the rest keeps working.
+
+**2. `settings.json` needs codemode.** `classifiers.json` only makes models
+*exist*; the agent reaches them through the `codemode` tool, which is off by
+default:
+
+```json
+{ "defaultTools": ["+codemode"] }
+```
+
+Without it the feature is silently absent, so the entrypoint logs
+`WARN: classifiers.json đã cài nhưng settings.json THIẾU "defaultTools": ["+codemode"]`.
+That WARN is the whole diagnosis — fix the `settings.json` key in the same
+ConfigMap.
+
+**3. Credential.** Put the key `ROUTER_API_KEY` in the runner env file (§3c) so
+it reaches every run on the pod. The extension never logs it, never writes it, and
+redacts anything that looks like a bearer token before logging an error.
+
+**4. Restart.** The copies in `$HOME` are made once at container start:
+
+```bash
+kubectl -n multica rollout restart statefulset/multica-agent   # kills running tasks
+```
+
+**Verify** (log lines, no secrets in them):
+
+```
+[entrypoint] pi_extensions   = /usr/local/lib/pi-runner/pi-extensions (1 file(s) → /home/agent/.pi/agent/extensions)
+[entrypoint] pi_models       = /run/pi-models (3 file(s) → /home/agent/.pi/agent)
+[router-classifier] registered provider "router-classifier" api="router-classifier-systemone" models=[openrouter/typesafe/jev-1.14] → https://router.maobui.com/v1/systemone
+```
+
+A live smoke test from inside the pod (the only proof the router accepts the
+credential and the wire mapping; CI cannot do this, it has no key):
+
+```bash
+kubectl -n multica exec -it multica-agent-0 -- bash -lc \
+  'pi -e /home/agent/.pi/agent/extensions/router-classifier.ts --list-models >/dev/null && echo engine-ok'
+```
+
+Then run one real classify from a `codemode` script in a session:
+`models.getModelOfType("classifier", "router-classifier", "openrouter/typesafe/jev-1.14")`
+and check `stopReason === "stop"` — `classify()` does **not** throw on failure, it
+returns `stopReason: "error"` with empty `answers`, so a caller that ignores
+`stopReason` silently loses the decision.
+
+Limits worth remembering: a classifier cannot replace `agent.model` (no tool
+calls, no multi-step); it is cheap per call but **not per character** — the state
+is truncated to `PI_CLASSIFIER_MAX_STATE_CHARS` (default 16000) because 300k
+characters costs about $0.0063, more than a chat turn; and `clef-flash` is cheaper
+but was measured letting a hardcoded-API-key diff through 8/8 times — use jev for
+any gate.
+
+**Rollback** (feature off, runtime unaffected):
+
+```bash
+# 1. drop the key (the engine then registers nothing and logs one WARN)
+kubectl -n multica patch configmap pi-models --type=json \
+  -p '[{"op":"remove","path":"/data/classifiers.json"}]'
+# 2. restart so the copies in $HOME disappear
+kubectl -n multica rollout restart statefulset/multica-agent
+```
+
+Or roll back the image (`git revert <sha>` + the previous tag, §5) — the
+pre-HYP-389 image simply never copies the extension. Neither step requires
+removing `models.json`, `settings.json`, or `defaultTools: ["+codemode"]`: leaving
+codemode enabled with no classifier config does nothing.
+
 ## 4. Image pull Secret for private GHCR
 
 The GHCR package is private, so the kubelet needs credentials to pull it. This
@@ -691,13 +807,14 @@ No docker and no root needed for the entrypoint behaviour test:
 
 ```bash
 bash -n runners/pi/entrypoint.sh
-bash runners/pi/tests/entrypoint_test.sh   # behaviour + preflight pi-agent + pi-models cases, stubs only
+bash runners/pi/tests/entrypoint_test.sh   # behaviour + preflight pi-agent + pi-models + classifier-extension cases, stubs only
+bash runners/pi/tests/classifier_extension_test.sh  # classifier engine offline (inject fetch); add --require-pi to insist on the real-Pi load test
 bash runners/pi/tests/media_toolchain_test.sh <image>              # ffmpeg gated / ffprobe not (needs docker)
 bash runners/pi/tests/media_toolchain_test.sh <image> --expect-missing  # negative control, must fail on a bare base image
 bash runners/pi/tests/rust_toolchain_test.sh <image>               # Rust: build/test/fmt/clippy + gdb, gated (needs docker)
 bash runners/pi/tests/rust_toolchain_test.sh <image> --expect-missing    # negative control, must fail on a bare base image
 bash runners/pi/tests/rust_dist_checksums.sh arm64                 # bảng sha trong Dockerfile vs tarball thật (no docker)
-shellcheck runners/pi/entrypoint.sh runners/pi/tests/media_toolchain_test.sh runners/pi/tests/rust_toolchain_test.sh runners/pi/tests/rust_dist_checksums.sh
+shellcheck runners/pi/entrypoint.sh runners/pi/tests/media_toolchain_test.sh runners/pi/tests/rust_toolchain_test.sh runners/pi/tests/rust_dist_checksums.sh runners/pi/tests/classifier_extension_test.sh
 actionlint .github/workflows/build-pi-runner.yml
 kubeconform -strict -summary deploy/k8s/pi-runner.yaml
 kubeconform -strict -summary deploy/k8s/pi-runner-statefulset.yaml

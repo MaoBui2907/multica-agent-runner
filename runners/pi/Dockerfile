@@ -228,6 +228,14 @@ COPY --chmod=0755 build-gate memory-brake  /usr/local/lib/pi-runner/
 COPY --chmod=0644 slot-record.sh           /usr/local/lib/pi-runner/
 COPY --chmod=0755 test-build-gate.sh gate-profile.sh /usr/local/lib/pi-runner/
 COPY --chmod=0755 verify-runner.sh         /usr/local/lib/pi-runner/verify-runner
+# ── classifier engine (HYP-389) ────────────────────────────
+# The extension is CODE, so it ships in the image (reviewed, versioned) — but it
+# lands OUTSIDE $HOME: /home/agent/.pi is a subPath of the PVC in production, so
+# anything the image puts there is shadowed by the volume. `entrypoint.sh` (block
+# 0d) copies these files into $HOME/.pi/agent/extensions/ as uid 1000, which is
+# the location Pi auto-discovers. The config (classifiers.json) is NOT here: it is
+# a ConfigMap key, so adding or repricing a model needs no image rebuild.
+COPY --chmod=0644 pi-extensions/           /usr/local/lib/pi-runner/pi-extensions/
 # /etc/profile overwrites PATH in this image, which would drop the gate for
 # login shells (`bash -lc`). Re-prepend it there too.
 COPY --chmod=0644 gate-profile.sh          /etc/profile.d/zz-pi-runner-gate.sh
@@ -376,7 +384,15 @@ RUN set -eux; \
     # /home/agent, which uid 1000 could then not write at runtime.
     env HOME=/tmp/gate-build-test /usr/local/lib/pi-runner/test-build-gate.sh; \
     rm -rf /tmp/gate-build-test; \
-    test ! -e /home/agent/.pi-runner
+    test ! -e /home/agent/.pi-runner; \
+    # ── classifier engine (HYP-389) ──
+    # The tests above do not need the extension to load; these assertions do: the
+    # engine must exist outside $HOME (readable by uid 1000 at runtime), and
+    # nothing may be baked into $HOME/.pi — that path is a subPath of the PVC in
+    # production, so files there are shadowed by the volume and only mislead.
+    test -r /usr/local/lib/pi-runner/pi-extensions/router-classifier.ts; \
+    test ! -e /home/agent/.pi/extensions; \
+    test ! -e /home/agent/.pi
 
 USER agent
 

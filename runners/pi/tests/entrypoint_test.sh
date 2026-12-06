@@ -116,6 +116,7 @@ new_case() {
     -e "s|^WS_ROOT=.*|WS_ROOT=$CASE_DIR/ws|" \
     -e "s|^RUNNER_ENV_FILE=.*|RUNNER_ENV_FILE=$CASE_ENV_FILE|" \
     -e "s|^PI_MODELS_DIR=.*|PI_MODELS_DIR=$CASE_DIR/pi-models|" \
+    -e "s|^PI_EXTENSIONS_SRC=.*|PI_EXTENSIONS_SRC=$CASE_DIR/image-pi-extensions|" \
     "$ENTRYPOINT" > "$CASE_DIR/entrypoint.sh"
   chmod +x "$CASE_DIR/entrypoint.sh"
   # Bắt buộc: bốn hằng số đường dẫn phải thực sự trỏ vào temp trước khi chạy case.
@@ -131,6 +132,14 @@ new_case() {
   else
     printf 'NOTE  %s: entrypoint không có hằng PI_MODELS_DIR (bản trước HYP-320) — case models sẽ FAIL\n' "$1"
     ok "$1: rewrite 4 hằng số đường dẫn (PAT_FILE, GH_TOKEN_FILE, WS_ROOT, RUNNER_ENV_FILE) → temp"
+  fi
+  # PI_EXTENSIONS_SRC (HYP-389) cũng là đường dẫn ĐỌC ⇒ rewrite mềm, cùng lý do:
+  # bản trước HYP-389 không có hằng này và case classifier phải FAIL, không giết
+  # cả file test.
+  if grep -qxF "PI_EXTENSIONS_SRC=$CASE_DIR/image-pi-extensions" "$CASE_DIR/entrypoint.sh"; then
+    ok "$1: rewrite 6 hằng số đường dẫn (thêm PI_EXTENSIONS_SRC) → temp"
+  else
+    printf 'NOTE  %s: entrypoint không có hằng PI_EXTENSIONS_SRC (bản trước HYP-389) — case classifier sẽ FAIL\n' "$1"
   fi
 }
 
@@ -551,10 +560,162 @@ else
   ok "case14 không để lại .write-probe trong \$HOME/.pi/agent"
 fi
 
+# ── Case 15 (HYP-389): engine classifier bake trong image → $HOME/.pi/agent/extensions ──
+# Pi chỉ tự load extension từ ~/.pi/agent/extensions/*.ts. Image KHÔNG được chứa
+# sẵn file ở đó (/home/agent/.pi là subPath của PVC nên bị che), nên entrypoint
+# phải copy từ đường bake ngoài $HOME — và phải copy được bằng uid 1000.
+new_case classifier-extension-copy
+printf 'dummy-pat-not-a-secret\n' > "$CASE_DIR/multica-pat"
+mkdir -p "$CASE_DIR/image-pi-extensions"
+printf 'export default function () {}\n' > "$CASE_DIR/image-pi-extensions/router-classifier.ts"
+# 0644 root-owned là hình dạng thật trong image (COPY --chmod=0644).
+chmod 0644 "$CASE_DIR/image-pi-extensions/router-classifier.ts"
+rc=0
+run_case MULTICA_SERVER_URL=https://stub.invalid || rc=$?
+if [ "$rc" -eq 0 ] && grep -qF "starting daemon" "$CASE_DIR/out.log"; then
+  ok "case15 có engine trong image: vẫn đi tới daemon (exit 0)"
+else
+  bad "case15 có engine trong image: exit $rc (err: $(tr '\n' ' ' < "$CASE_DIR/err.log" | tail -c 200))"
+fi
+# Không có classifiers.json là trạng thái bình thường: engine vẫn phải được cài,
+# vì extension tự bỏ qua khi thiếu config (đã kiểm ở classifier_extension_test.sh).
+if cmp -s "$CASE_DIR/image-pi-extensions/router-classifier.ts" "$CASE_DIR/home/.pi/agent/extensions/router-classifier.ts"; then
+  ok "case15 engine được copy vào \$HOME/.pi/agent/extensions (kể cả khi KHÔNG có classifiers.json)"
+else
+  bad "case15 engine KHÔNG được copy vào \$HOME/.pi/agent/extensions — extension sẽ không load"
+fi
+if [ -w "$CASE_DIR/home/.pi/agent/extensions/router-classifier.ts" ]; then
+  ok "case15 bản copy trong \$HOME ghi được bởi uid 1000"
+else
+  bad "case15 bản copy trong \$HOME vẫn read-only"
+fi
+if grep -qF "pi_extensions   = $CASE_DIR/image-pi-extensions (1 file(s)" "$CASE_DIR/out.log"; then
+  ok "case15 log pi_extensions nêu đúng 1 file đã copy"
+else
+  bad "case15 log pi_extensions sai (got: $(grep -F 'pi_extensions' "$CASE_DIR/out.log" | tr '\n' ' '))"
+fi
+
+# ── Case 15b: classifiers.json cạnh models/settings → copy + WARN khi thiếu +codemode ──
+new_case classifier-config-copy
+printf 'dummy-pat-not-a-secret\n' > "$CASE_DIR/multica-pat"
+mkdir -p "$CASE_DIR/pi-models" "$CASE_DIR/image-pi-extensions"
+printf '{"providers":{"router-classifier":{"baseUrl":"https://router.invalid/v1"}}}\n' \
+  > "$CASE_DIR/pi-models/classifiers.json"
+printf '{"theme":"stub"}\n' > "$CASE_DIR/pi-models/settings.json"
+printf 'export default function () {}\n' > "$CASE_DIR/image-pi-extensions/router-classifier.ts"
+chmod 0444 "$CASE_DIR/pi-models/classifiers.json" "$CASE_DIR/pi-models/settings.json"
+rc=0
+run_case MULTICA_SERVER_URL=https://stub.invalid || rc=$?
+if [ "$rc" -eq 0 ] && grep -qF "starting daemon" "$CASE_DIR/out.log"; then
+  ok "case15b có classifiers.json: vẫn đi tới daemon (exit 0)"
+else
+  bad "case15b có classifiers.json: exit $rc"
+fi
+if cmp -s "$CASE_DIR/pi-models/classifiers.json" "$CASE_DIR/home/.pi/agent/classifiers.json"; then
+  ok "case15b classifiers.json được copy vào \$HOME/.pi/agent"
+else
+  bad "case15b classifiers.json KHÔNG được copy vào \$HOME/.pi/agent"
+fi
+if [ -w "$CASE_DIR/home/.pi/agent/classifiers.json" ]; then
+  ok "case15b bản copy classifiers.json ghi được bởi uid 1000"
+else
+  bad "case15b bản copy classifiers.json vẫn read-only"
+fi
+# Codemode là đường duy nhất agent gọi tới classifier: thiếu nó phải thấy WARN rõ,
+# nếu không tính năng sẽ "im lặng không tồn tại" sau khi deploy.
+if grep -qF 'THIẾU "defaultTools": ["+codemode"]' "$CASE_DIR/out.log"; then
+  ok "case15b settings.json thiếu +codemode: có WARN nêu đúng dòng cần thêm"
+else
+  bad "case15b settings.json thiếu +codemode nhưng không WARN"
+fi
+
+# ── Case 15c: JSON hỏng vẫn copy nguyên byte (extension tự WARN, không phải entrypoint) ──
+# Entrypoint không được bắt đầu parse JSON: nó không phải chỗ chịu trách nhiệm về
+# schema, và một file hỏng phải tới được extension (nơi có WARN chẩn đoán).
+new_case classifier-config-broken
+printf 'dummy-pat-not-a-secret\n' > "$CASE_DIR/multica-pat"
+mkdir -p "$CASE_DIR/pi-models"
+printf '{"providers": {' > "$CASE_DIR/pi-models/classifiers.json"
+rc=0
+run_case MULTICA_SERVER_URL=https://stub.invalid || rc=$?
+if [ "$rc" -eq 0 ] && grep -qF "starting daemon" "$CASE_DIR/out.log"; then
+  ok "case15c classifiers.json JSON hỏng: container vẫn start (exit 0)"
+else
+  bad "case15c classifiers.json JSON hỏng làm chết container (exit $rc)"
+fi
+if cmp -s "$CASE_DIR/pi-models/classifiers.json" "$CASE_DIR/home/.pi/agent/classifiers.json"; then
+  ok "case15c file hỏng được copy nguyên byte (extension WARN, không phải entrypoint)"
+else
+  bad "case15c entrypoint không copy file hỏng (hoặc sửa nội dung)"
+fi
+
+# ── Case 15d: thiếu engine + thiếu config → WARN rồi vẫn start ──
+new_case classifier-absent
+printf 'dummy-pat-not-a-secret\n' > "$CASE_DIR/multica-pat"
+# CASE_DIR/image-pi-extensions không tồn tại; không có $CASE_DIR/pi-models.
+rc=0
+run_case MULTICA_SERVER_URL=https://stub.invalid || rc=$?
+if [ "$rc" -eq 0 ] && grep -qF "starting daemon" "$CASE_DIR/out.log"; then
+  ok "case15d không engine, không config: vẫn start (contract 'chỉ cần server URL + PAT' giữ nguyên)"
+else
+  bad "case15d không engine, không config làm chết container (exit $rc)"
+fi
+if grep -qF 'WARN: pi_extensions' "$CASE_DIR/out.log"; then
+  ok "case15d log có WARN pi_extensions (không im lặng)"
+else
+  bad "case15d không log WARN pi_extensions"
+fi
+if [ -e "$CASE_DIR/home/.pi/agent/classifiers.json" ]; then
+  bad "case15d tạo classifiers.json dù không có nguồn"
+else
+  ok "case15d không tạo classifiers.json khi không có nguồn"
+fi
+
+# ── Case 15e: có classifiers.json nhưng KHÔNG cài được engine → WARN to ──
+new_case classifier-config-without-engine
+printf 'dummy-pat-not-a-secret\n' > "$CASE_DIR/multica-pat"
+mkdir -p "$CASE_DIR/pi-models"
+printf '{"providers":{}}\n' > "$CASE_DIR/pi-models/classifiers.json"
+printf '{"defaultTools":["+codemode"]}\n' > "$CASE_DIR/pi-models/settings.json"
+rc=0
+run_case MULTICA_SERVER_URL=https://stub.invalid || rc=$?
+if [ "$rc" -eq 0 ] && grep -qF "starting daemon" "$CASE_DIR/out.log"; then
+  ok "case15e có config thiếu engine: vẫn start (exit 0)"
+else
+  bad "case15e có config thiếu engine làm chết container (exit $rc)"
+fi
+if grep -qF 'classifier sẽ không hoạt động' "$CASE_DIR/out.log"; then
+  ok "case15e cảnh báo classifiers.json sẽ không hoạt động khi thiếu engine"
+else
+  bad "case15e im lặng khi có config mà không có engine"
+fi
+if grep -qF 'THIẾU "defaultTools"' "$CASE_DIR/out.log"; then
+  bad "case15e WARN +codemode xuất hiện dù settings.json đã có +codemode"
+else
+  ok "case15e settings.json có +codemode: không WARN oan"
+fi
+
+# ── Case 15f: nguồn extension rỗng → 0 file, không bịa, vẫn start ──
+new_case classifier-source-empty
+printf 'dummy-pat-not-a-secret\n' > "$CASE_DIR/multica-pat"
+mkdir -p "$CASE_DIR/image-pi-extensions"
+rc=0
+run_case MULTICA_SERVER_URL=https://stub.invalid || rc=$?
+if [ "$rc" -eq 0 ] && grep -qF "starting daemon" "$CASE_DIR/out.log"; then
+  ok "case15f nguồn extension rỗng: vẫn start (exit 0)"
+else
+  bad "case15f nguồn extension rỗng làm chết container (exit $rc)"
+fi
+if grep -qF "pi_extensions   = $CASE_DIR/image-pi-extensions (0 file(s)" "$CASE_DIR/out.log"; then
+  ok "case15f log nêu 0 file (không bịa)"
+else
+  bad "case15f log pi_extensions sai khi nguồn rỗng"
+fi
+
 
 echo
 if [ "$FAILS" -ne 0 ]; then
   echo "RESULT: FAIL ($FAILS assertion(s) failed)" >&2
   exit 1
 fi
-echo "RESULT: PASS (9 behaviour/env-file cases + 4 preflight directory cases + 1 probe-collision case + 2 pi-models cases)"
+echo "RESULT: PASS (9 behaviour/env-file cases + 4 preflight directory cases + 1 probe-collision case + 2 pi-models cases + 6 classifier-extension cases)"
