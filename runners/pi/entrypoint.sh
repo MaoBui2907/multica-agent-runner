@@ -198,24 +198,34 @@ else
   log "WARN: pi_models $PI_MODELS_DIR không có — dùng model config sẵn trong image"
 fi
 
-# ── 0d. Classifier engine: extension bake trong image → $HOME/.pi/agent/extensions (HYP-389) ──
+# ── 0d. Extensions bake trong image → $HOME/.pi/agent/extensions (HYP-389, HYP-392) ──
 # Pi tự quét ~/.pi/agent/extensions/*.ts (docs extensions.md), nên chỉ cần copy
 # đúng chỗ là extension được load — không cần khai trong settings.json.
-# Contract giữ nguyên: thiếu nguồn ⇒ WARN rồi đi tiếp, KHÔNG die.
+# Thư mục này có NHIỀU extension (classifier engine + trần thời gian bash), nên
+# mỗi WARN phải nói về "extension" chứ không được nói về classifier: câu WARN
+# sai địa chỉ làm người vận hành đi tìm lỗi ở đúng chỗ không có lỗi.
+# Contract giữ nguyên: thiếu nguồn / một file lỗi ⇒ WARN rồi đi tiếp, KHÔNG die.
 pi_ext_installed=0
+pi_ext_names=""
 if [ -d "$PI_EXTENSIONS_SRC" ]; then
   if mkdir -p "$PI_AGENT_DIR/extensions" 2>/dev/null; then
     for pi_ext_src in "$PI_EXTENSIONS_SRC"/*.ts; do
       [ -f "$pi_ext_src" ] || continue
-      pi_ext_dst="$PI_AGENT_DIR/extensions/$(basename "$pi_ext_src")"
+      pi_ext_name=$(basename "$pi_ext_src")
+      pi_ext_dst="$PI_AGENT_DIR/extensions/$pi_ext_name"
       if cp -f "$pi_ext_src" "$pi_ext_dst" 2>/dev/null; then
         chmod u+w "$pi_ext_dst" 2>/dev/null || true
         pi_ext_installed=$((pi_ext_installed + 1))
+        pi_ext_names="${pi_ext_names:+$pi_ext_names }$pi_ext_name"
       else
-        log "WARN: không copy được $pi_ext_src → $pi_ext_dst (classifier sẽ không có engine)"
+        # Một file lỗi không được làm chết container và không được che file kia.
+        log "WARN: không copy được $pi_ext_src → $pi_ext_dst (extension $pi_ext_name sẽ không được load)"
       fi
     done
     log "pi_extensions   = $PI_EXTENSIONS_SRC ($pi_ext_installed file(s) → $PI_AGENT_DIR/extensions)"
+    # Liệt kê từng file đã cài: log tổng ở trên không nói file NÀO đã tới $HOME,
+    # nên khi thư mục có 2 extension và một cái mất tích thì log vẫn "xanh".
+    log "pi_extension    = ${pi_ext_names:-(không file nào)}"
     # Thư mục tồn tại nhưng KHÔNG traverse được là lỗi image, không phải "chưa
     # cấu hình": `COPY --chmod=0644 <dir>/` áp 0644 cho cả thư mục đích ⇒ mất bit
     # `x` (search) ⇒ glob `*.ts` vẫn khớp tên nhưng `[ -f "$f" ]` trên từng entry
@@ -223,21 +233,21 @@ if [ -d "$PI_EXTENSIONS_SRC" ]; then
     # có lỗi nào. Đây đúng là lỗi đã làm `image-contract` đỏ ở HYP-389. Nói thẳng
     # nguyên nhân thay vì log "0 file(s)" như một trạng thái bình thường.
     if [ "$pi_ext_installed" -eq 0 ] && [ ! -x "$PI_EXTENSIONS_SRC" ]; then
-      log "WARN: $PI_EXTENSIONS_SRC không traverse được (thiếu bit x, $(pi_owner_mode "$PI_EXTENSIONS_SRC" 2>/dev/null || echo 'mode=?')) — image sai mode thư mục, classifier sẽ không có engine"
+      log "WARN: $PI_EXTENSIONS_SRC không traverse được (thiếu bit x, $(pi_owner_mode "$PI_EXTENSIONS_SRC" 2>/dev/null || echo 'mode=?')) — image sai mode thư mục, extension sẽ không được cài"
     fi
   else
-    log "WARN: không tạo được $PI_AGENT_DIR/extensions — classifier sẽ không có engine (runtime vẫn chạy)"
+    log "WARN: không tạo được $PI_AGENT_DIR/extensions — extension sẽ không được cài (runtime vẫn chạy)"
   fi
 else
-  log "WARN: pi_extensions $PI_EXTENSIONS_SRC không có — không cài classifier engine (runtime vẫn chạy)"
+  log "WARN: pi_extensions $PI_EXTENSIONS_SRC không có — không cài extension nào (runtime vẫn chạy)"
 fi
 
-# Hai nửa của cùng một tính năng, cả hai đều là tuỳ chọn: engine mà không có
-# classifiers.json thì không đăng ký provider nào; config mà không có engine thì
-# không ai đọc. Nói rõ ra thay vì để classifier "im lặng không tồn tại".
+# Hai nửa của cùng một tính năng, cả hai đều là tuỳ chọn: extension classifier
+# mà không có classifiers.json thì không đăng ký provider nào; config mà không có
+# extension thì không ai đọc. Nói rõ ra thay vì để classifier "im lặng không tồn tại".
 if [ -f "$PI_AGENT_DIR/classifiers.json" ]; then
-  if [ "$pi_ext_installed" -eq 0 ]; then
-    log "WARN: có classifiers.json nhưng không cài được classifier engine từ $PI_EXTENSIONS_SRC — classifier sẽ không hoạt động (image cũ?)"
+  if [ ! -f "$PI_AGENT_DIR/extensions/router-classifier.ts" ]; then
+    log "WARN: có classifiers.json nhưng không cài được classifier extension từ $PI_EXTENSIONS_SRC — classifier sẽ không hoạt động (image cũ?)"
   fi
   # codemode là đường duy nhất agent gọi tới classifier trong lượt; thiếu nó thì
   # model có đăng ký cũng không với tới được. settings.json là ConfigMap của user

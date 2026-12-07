@@ -560,14 +560,17 @@ else
   ok "case14 không để lại .write-probe trong \$HOME/.pi/agent"
 fi
 
-# ── Case 15 (HYP-389): engine classifier bake trong image → $HOME/.pi/agent/extensions ──
+# ── Case 15 (HYP-389, HYP-392): extension bake trong image → $HOME/.pi/agent/extensions ──
 # Pi chỉ tự load extension từ ~/.pi/agent/extensions/*.ts. Image KHÔNG được chứa
 # sẵn file ở đó (/home/agent/.pi là subPath của PVC nên bị che), nên entrypoint
 # phải copy từ đường bake ngoài $HOME — và phải copy được bằng uid 1000.
+# Từ HYP-392 thư mục có HAI extension (classifier engine + trần thời gian bash),
+# nên case này dựng đúng hình dạng 2 file của image thật.
 new_case classifier-extension-copy
 printf 'dummy-pat-not-a-secret\n' > "$CASE_DIR/multica-pat"
 mkdir -p "$CASE_DIR/image-pi-extensions"
 printf 'export default function () {}\n' > "$CASE_DIR/image-pi-extensions/router-classifier.ts"
+printf 'export default function () {}\n' > "$CASE_DIR/image-pi-extensions/bash-timeout-guard.ts"
 # Hình dạng THẬT của image sau HYP-389: thư mục `0755`, file `0644`. Đặt mode
 # TƯỜNG MINH, không phó mặc `mkdir -p` (mode phụ thuộc umask của máy chạy test).
 # Trước đây case này để thư mục 0755 do `mkdir -p` và chỉ chmod FILE, nên nó dựng
@@ -575,12 +578,13 @@ printf 'export default function () {}\n' > "$CASE_DIR/image-pi-extensions/router
 # minh được rằng bit `x` của thư mục là thứ quyết định. Cặp case15 (0755 ⇒ copy
 # được) ↔ case15g (0644 ⇒ không copy được) mới là phép thử của tính chất đó.
 chmod 0755 "$CASE_DIR/image-pi-extensions"
-chmod 0644 "$CASE_DIR/image-pi-extensions/router-classifier.ts"
+chmod 0644 "$CASE_DIR/image-pi-extensions/router-classifier.ts" "$CASE_DIR/image-pi-extensions/bash-timeout-guard.ts"
 # Tiền đề: uid hiện tại phải traverse được thư mục — nếu không, case này không
 # còn là "hình dạng đúng" và phần PASS bên dưới sẽ vô nghĩa.
 if [ "$(stat -c '%a' "$CASE_DIR/image-pi-extensions")" = 755 ] \
-   && [ -f "$CASE_DIR/image-pi-extensions/router-classifier.ts" ]; then
-  ok "case15 tiền đề: thư mục nguồn 0755 + file 0644 = hình dạng thật của image"
+   && [ -f "$CASE_DIR/image-pi-extensions/router-classifier.ts" ] \
+   && [ -f "$CASE_DIR/image-pi-extensions/bash-timeout-guard.ts" ]; then
+  ok "case15 tiền đề: thư mục nguồn 0755 + 2 file 0644 = hình dạng thật của image"
 else
   bad "case15 tiền đề sai: mode thư mục nguồn không phải 0755 hoặc không stat được file"
 fi
@@ -598,13 +602,27 @@ if cmp -s "$CASE_DIR/image-pi-extensions/router-classifier.ts" "$CASE_DIR/home/.
 else
   bad "case15 engine KHÔNG được copy vào \$HOME/.pi/agent/extensions — extension sẽ không load"
 fi
+# HYP-392: extension THỨ HAI phải tới nơi cùng lúc. Một vòng lặp chỉ copy file
+# đầu tiên (hoặc `basename` sai) vẫn xanh ở assertion trên.
+if cmp -s "$CASE_DIR/image-pi-extensions/bash-timeout-guard.ts" "$CASE_DIR/home/.pi/agent/extensions/bash-timeout-guard.ts"; then
+  ok "case15 extension thứ hai (bash-timeout-guard.ts) cũng được copy nguyên byte"
+else
+  bad "case15 bash-timeout-guard.ts KHÔNG được copy vào \$HOME/.pi/agent/extensions — mất trần thời gian bash"
+fi
+if grep -qF "pi_extension    = " "$CASE_DIR/out.log" \
+   && grep -qF "router-classifier.ts" <<<"$(grep -F 'pi_extension    =' "$CASE_DIR/out.log")" \
+   && grep -qF "bash-timeout-guard.ts" <<<"$(grep -F 'pi_extension    =' "$CASE_DIR/out.log")"; then
+  ok "case15 log liệt kê tên CẢ HAI file đã cài (không chỉ con số tổng)"
+else
+  bad "case15 log pi_extension không liệt kê đủ hai file ('$(grep -F 'pi_extension' "$CASE_DIR/out.log" | tr '\n' ' ')')"
+fi
 if [ -w "$CASE_DIR/home/.pi/agent/extensions/router-classifier.ts" ]; then
   ok "case15 bản copy trong \$HOME ghi được bởi uid 1000"
 else
   bad "case15 bản copy trong \$HOME vẫn read-only"
 fi
-if grep -qF "pi_extensions   = $CASE_DIR/image-pi-extensions (1 file(s)" "$CASE_DIR/out.log"; then
-  ok "case15 log pi_extensions nêu đúng 1 file đã copy"
+if grep -qF "pi_extensions   = $CASE_DIR/image-pi-extensions (2 file(s)" "$CASE_DIR/out.log"; then
+  ok "case15 log pi_extensions nêu đúng 2 file đã copy"
 else
   bad "case15 log pi_extensions sai (got: $(grep -F 'pi_extensions' "$CASE_DIR/out.log" | tr '\n' ' '))"
 fi
@@ -726,6 +744,71 @@ else
   bad "case15f log pi_extensions sai khi nguồn rỗng"
 fi
 
+# ── Case 15f2 (HYP-392): một file copy được, một file lỗi → KHÔNG chết container ──
+# Bối cảnh: từ HYP-392 thư mục nguồn có 2 extension. Nếu `cp` của file thứ hai
+# hỏng (file không đọc được, đĩa đầy, PVC chuyển read-only giữa vòng lặp) thì
+# file thứ nhất vẫn phải được cài, container vẫn phải start, và log phải nói rõ
+# file NÀO hỏng — im lặng bỏ qua là mất một cơ chế mà không ai biết.
+#
+# Cách ép lỗi đúng MỘT file: file nguồn thứ hai mode 0000 ⇒ `cp` fail EACCES,
+# trong khi `[ -f "$f" ]` vẫn đúng (stat chỉ cần quyền trên thư mục). Chạy bằng
+# root thì CAP_DAC_OVERRIDE làm phép thử vô nghĩa, nên case tự nói ra.
+new_case classifier-extension-partial
+printf 'dummy-pat-not-a-secret\n' > "$CASE_DIR/multica-pat"
+mkdir -p "$CASE_DIR/image-pi-extensions"
+printf 'export default function () {}\n' > "$CASE_DIR/image-pi-extensions/router-classifier.ts"
+printf 'export default function () {}\n' > "$CASE_DIR/image-pi-extensions/bash-timeout-guard.ts"
+chmod 0755 "$CASE_DIR/image-pi-extensions"
+chmod 0644 "$CASE_DIR/image-pi-extensions/router-classifier.ts"
+chmod 0000 "$CASE_DIR/image-pi-extensions/bash-timeout-guard.ts"
+# Tiền đề: thư mục vẫn liệt kê được (nếu không thì entrypoint bỏ qua cả hai file
+# và case này kiểm nhầm nhánh), và file kia THẬT SỰ không đọc được.
+if [ ! -r "$CASE_DIR/image-pi-extensions/bash-timeout-guard.ts" ] \
+   && [ -f "$CASE_DIR/image-pi-extensions/bash-timeout-guard.ts" ]; then
+  ok "case15f2 tiền đề: một file đọc được, một file nguồn 0000 (đúng hình dạng 'một file lỗi')"
+else
+  printf 'NOTE  case15f2 chạy bằng uid %s ⇒ file 0000 vẫn đọc được (root/CAP_DAC_OVERRIDE); chỉ kiểm nhánh không-die\n' "$(id -u)"
+fi
+rc=0
+run_case MULTICA_SERVER_URL=https://stub.invalid || rc=$?
+if [ "$rc" -eq 0 ] && grep -qF "starting daemon" "$CASE_DIR/out.log"; then
+  ok "case15f2 một extension copy lỗi: vẫn start (exit 0) — không die vì một extension"
+else
+  bad "case15f2 một extension copy lỗi làm chết container (exit $rc)"
+fi
+if [ -f "$CASE_DIR/home/.pi/agent/extensions/router-classifier.ts" ]; then
+  ok "case15f2 file copy được KHÔNG bị bỏ vì file kia lỗi (vòng lặp không dừng)"
+else
+  bad "case15f2 file copy được bị mất khi file khác lỗi — một extension hỏng kéo theo cả cái tốt"
+fi
+if [ -r "$CASE_DIR/image-pi-extensions/bash-timeout-guard.ts" ]; then
+  # Nhánh root: file 0000 vẫn copy được ⇒ hai file, và điều đó cũng phải đúng log.
+  if grep -qF "pi_extensions   = $CASE_DIR/image-pi-extensions (2 file(s)" "$CASE_DIR/out.log"; then
+    ok "case15f2 (root) cả 2 file copy được ⇒ log nêu 2 file"
+  else
+    bad "case15f2 (root) log pi_extensions sai ('$(grep -F 'pi_extensions' "$CASE_DIR/out.log" | tr '\n' ' ')')"
+  fi
+else
+  if grep -qF "pi_extensions   = $CASE_DIR/image-pi-extensions (1 file(s)" "$CASE_DIR/out.log"; then
+    ok "case15f2 log đếm đúng 1 file cài được (không bịa 2)"
+  else
+    bad "case15f2 log pi_extensions sai ('$(grep -F 'pi_extensions' "$CASE_DIR/out.log" | tr '\n' ' ')')"
+  fi
+  if grep -qF 'WARN: không copy được' "$CASE_DIR/out.log" \
+     && grep -qF 'bash-timeout-guard.ts' <<<"$(grep -F 'không copy được' "$CASE_DIR/out.log")"; then
+    ok "case15f2 WARN nêu ĐÚNG TÊN file hỏng"
+  else
+    bad "case15f2 không WARN đúng file hỏng ('$(grep -F 'không copy được' "$CASE_DIR/out.log" | tr '\n' ' ')')"
+  fi
+fi
+# Từ HYP-392 mọi WARN của block 0d phải nói về "extension", không phải classifier:
+# câu WARN sai địa chỉ làm người vận hành đi tìm lỗi ở chỗ không có lỗi.
+if grep -qF 'classifier sẽ không có engine' "$CASE_DIR/out.log"; then
+  bad "case15f2 WARN của block 0d vẫn nói 'classifier sẽ không có engine' — sai địa chỉ từ HYP-392"
+else
+  ok "case15f2 WARN của block 0d không nói về classifier (đúng địa chỉ: extension)"
+fi
+
 # ── Case 15g: nguồn engine 0644 (mất bit x) → KHÔNG copy được, phải nói đúng nguyên nhân ──
 # Đây là đúng hình dạng lỗi đã làm job `image-contract` đỏ ở vòng đầu:
 # `COPY --chmod=0644 pi-extensions/` áp 0644 cho cả THƯ MỤC đích ⇒ mất bit `x`
@@ -833,4 +916,4 @@ if [ "$FAILS" -ne 0 ]; then
   echo "RESULT: FAIL ($FAILS assertion(s) failed)" >&2
   exit 1
 fi
-echo "RESULT: PASS (9 behaviour/env-file cases + 4 preflight directory cases + 1 probe-collision case + 2 pi-models cases + 8 classifier-extension cases)"
+echo "RESULT: PASS (9 behaviour/env-file cases + 4 preflight directory cases + 1 probe-collision case + 2 pi-models cases + 9 classifier-extension cases)"

@@ -396,9 +396,9 @@ RUN set -eux; \
     env HOME=/tmp/gate-build-test /usr/local/lib/pi-runner/test-build-gate.sh; \
     rm -rf /tmp/gate-build-test; \
     test ! -e /home/agent/.pi-runner; \
-    # ── classifier engine (HYP-389) ──
-    # The tests above do not need the extension to load; these assertions do: the
-    # engine must exist outside $HOME (readable by uid 1000 at runtime), and
+    # ── pi extensions: classifier engine + bash timeout guard (HYP-389, HYP-392) ──
+    # The tests above do not need the extensions to load; these assertions do: each
+    # extension must exist outside $HOME (readable by uid 1000 at runtime), and
     # nothing may be baked into $HOME/.pi — that path is a subPath of the PVC in
     # production, so files there are shadowed by the volume and only mislead.
     # `test -r` is NOT a usable assertion here: this RUN is root, and root
@@ -408,18 +408,23 @@ RUN set -eux; \
     # plus the mode of the file. Assert those numbers, which is exactly what
     # broke: a 0644 *directory* was unreadable for uid 1000 while every root-run
     # check passed.
+    # Both extensions are asserted one by one, not just "some .ts file exists":
+    # a missing bash-timeout-guard.ts is a silent regression to hung runs (HYP-390),
+    # and it must break the build, not the cluster.
     ENGINE_DIR=/usr/local/lib/pi-runner/pi-extensions; \
     test "$(stat -c '%a' "$ENGINE_DIR")" = 755; \
     test "$(stat -c '%U:%G' "$ENGINE_DIR")" = root:root; \
     test -f "$ENGINE_DIR/router-classifier.ts"; \
     test "$(stat -c '%a' "$ENGINE_DIR/router-classifier.ts")" = 644; \
+    test -f "$ENGINE_DIR/bash-timeout-guard.ts"; \
+    test "$(stat -c '%a' "$ENGINE_DIR/bash-timeout-guard.ts")" = 644; \
     # Belt and braces: the same lookup the entrypoint does, executed as uid 1000
     # (the real runtime identity). `setpriv` ships in util-linux; if a future base
     # image drops it the mode assertions above still stand, so say so instead of
     # failing the build for a missing helper.
     if command -v setpriv >/dev/null 2>&1; then \
       setpriv --reuid=1000 --regid=1000 --clear-groups \
-        sh -c "test -n \"\$(find '$ENGINE_DIR' -maxdepth 1 -name '*.ts' -print -quit)\" && test -r '$ENGINE_DIR/router-classifier.ts'"; \
+        sh -c "test -n \"\$(find '$ENGINE_DIR' -maxdepth 1 -name '*.ts' -print -quit)\" && test -r '$ENGINE_DIR/router-classifier.ts' && test -r '$ENGINE_DIR/bash-timeout-guard.ts'"; \
     else \
       echo 'note: setpriv không có — chỉ kiểm mode bit cho đường dẫn engine'; \
     fi; \
