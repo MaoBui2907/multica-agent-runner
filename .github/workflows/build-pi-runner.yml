@@ -50,6 +50,22 @@ jobs:
         shell: bash
         run: bash runners/pi/tests/classifier_extension_test.sh
 
+      # HYP-392: trần thời gian cho bash tool. Test chạy hoàn toàn offline — một
+      # fake `pi` object thu handler `tool_call`, event dựng tay, và package
+      # `@earendil-works/pi-coding-agent` được stub qua module resolver
+      # (`--import`), nên KHÔNG cần `npm install`, không cần binary `pi`, không
+      # mạng. Lớp "load bằng pi thật" tự SKIP khi máy không có `pi` (runner
+      # GitHub không cài Pi), nên step này không thể đỏ vì thiếu binary.
+      #
+      # Đây là step DUY NHẤT đỏ được khi ai đó gỡ cơ chế: cơ chế chính là file
+      # extension, và mutation check (gỡ `mutable.timeout = …` ⇒ 18 assertion
+      # FAIL) chỉ quan sát được từ test này. `entrypoint_test.sh` chỉ kiểm việc
+      # copy file, `image_contract_test.sh` chỉ kiểm image có file — cả hai vẫn
+      # xanh trên một extension rỗng ruột.
+      - name: Bash timeout guard — offline behaviour (trần 1200s, không bọc chuỗi, không throw)
+        shell: bash
+        run: bash runners/pi/tests/bash_timeout_extension_test.sh
+
       # HYP-207: guard `MULTICA_` trong template Infisical là thứ duy nhất ngăn
       # key từ Infisical phá task token của mọi run. Mất guard ⇒ fail ở đây ⇒
       # `build` (needs: entrypoint-contract) không publish image.

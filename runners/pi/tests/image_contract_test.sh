@@ -54,6 +54,15 @@ if grep -qE '^COPY --chmod=0755 pi-extensions/[[:space:]]' "$DOCKERFILE"; then
 else
   bad "Dockerfile: COPY pi-extensions/ không dùng --chmod=0755 — mode 0644 cho THƯ MỤC làm uid 1000 không đọc được engine"
 fi
+# HYP-392: khối assert của image phải đòi CẢ HAI extension. Một file thiếu =
+# quay lại 6 run treo tới watchdog mà build vẫn xanh — đúng loại xanh-giả cần chặn.
+for engine in router-classifier.ts bash-timeout-guard.ts; do
+  if grep -qF "ENGINE_DIR/$engine\")\" = 644" "$DOCKERFILE"; then
+    ok "Dockerfile: assert mode 644 cho $engine (từng file, không phải 'có .ts nào đó')"
+  else
+    bad "Dockerfile: thiếu assert mode 644 cho $engine — file thiếu mode sai sẽ lọt vào image"
+  fi
+done
 # Bit `x` của thư mục là thứ quyết định; `--chmod` trên một glob file thì không.
 if grep -qE '^COPY .*-extensions/\*?\.ts' "$DOCKERFILE"; then
   bad "Dockerfile: COPY glob *.ts cho engine — dùng dạng thư mục + chmod tường minh để mode thư mục kiểm được"
@@ -305,13 +314,24 @@ run_image "$CASE_DIR" - \
   --mount "type=bind,src=$CASE_DIR/models,dst=/run/pi-models,readonly" \
   || rc=$?
 assert_exit0 "$rc" "case5 có classifier config: exit 0"
-if grep -qF "pi_extensions   = /usr/local/lib/pi-runner/pi-extensions (1 file(s)" "$CASE_DIR/out/stdout.log"; then
-  ok "case5 entrypoint copy 1 file extension vào \$HOME/.pi/agent/extensions"
+if grep -qF "pi_extensions   = /usr/local/lib/pi-runner/pi-extensions (2 file(s)" "$CASE_DIR/out/stdout.log"; then
+  ok "case5 entrypoint copy 2 file extension vào \$HOME/.pi/agent/extensions"
 else
-  bad "case5 log pi_extensions sai ('$(grep -F 'pi_extensions' "$CASE_DIR/out/stdout.log" | tr '\n' ' ')')"
+  bad "case5 log pi_extensions sai ('$(grep -F 'pi_extensions' "$CASE_DIR/out/stdout.log" | tr '\n' ' ')') — phải là 2 file (classifier + trần bash)"
 fi
+# Từng file một: log tổng "2 file(s)" vẫn xanh nếu hai lần copy là cùng một file.
+for engine in router-classifier.ts bash-timeout-guard.ts; do
+  if grep -qF -- "$engine" <<<"$(grep -F 'pi_extension    =' "$CASE_DIR/out/stdout.log")"; then
+    ok "case5 log liệt kê tên file đã cài: $engine"
+  else
+    bad "case5 log KHÔNG liệt kê $engine ('$(grep -F 'pi_extension' "$CASE_DIR/out/stdout.log" | tr '\n' ' ')') — log tổng không nói file nào tới \$HOME"
+  fi
+done
 if docker run --rm --entrypoint sh "$IMAGE" -c "test -f /home/agent/.pi/agent/extensions/router-classifier.ts" >/dev/null 2>&1; then
   bad "case5 extension nằm trong \$HOME của container — phép thử copy vô nghĩa (image không được bake ở đó)"
+fi
+if docker run --rm --entrypoint sh "$IMAGE" -c "test -f /home/agent/.pi/agent/extensions/bash-timeout-guard.ts" >/dev/null 2>&1; then
+  bad "case5 bash-timeout-guard.ts nằm trong \$HOME của container — phép thử copy vô nghĩa (image không được bake ở đó)"
 fi
 if grep -qF "pi_models       = /run/pi-models (2 file(s)" "$CASE_DIR/out/stdout.log"; then
   ok "case5 entrypoint copy classifiers.json + settings.json từ ConfigMap giả"
@@ -361,8 +381,8 @@ if grep -qF 'WARN: pi_models' "$CASE_DIR/out/stdout.log"; then
 else
   bad "case6 không ConfigMap: thiếu WARN pi_models"
 fi
-if grep -qF "pi_extensions   = /usr/local/lib/pi-runner/pi-extensions (1 file(s)" "$CASE_DIR/out/stdout.log"; then
-  ok "case6 không ConfigMap: engine VẪN được cài (1 file) — hai nửa độc lập"
+if grep -qF "pi_extensions   = /usr/local/lib/pi-runner/pi-extensions (2 file(s)" "$CASE_DIR/out/stdout.log"; then
+  ok "case6 không ConfigMap: engine VẪN được cài (2 file) — hai nửa độc lập"
 else
   bad "case6 không ConfigMap: engine không được cài ('$(grep -F 'pi_extensions' "$CASE_DIR/out/stdout.log" | tr '\n' ' ')')"
 fi
@@ -375,6 +395,18 @@ if [ -f "$CASE_DIR/home/.pi/agent/extensions/router-classifier.ts" ]; then
   ok "case6 engine thật sự nằm trong \$HOME/.pi/agent/extensions (quan sát trên host qua bind mount)"
 else
   bad "case6 engine không có trong \$HOME/.pi/agent/extensions — Pi sẽ không load được extension"
+fi
+# HYP-392: cả HAI extension. Một cái tới $HOME là chưa đủ ⇒ phép thử riêng.
+if [ -f "$CASE_DIR/home/.pi/agent/extensions/bash-timeout-guard.ts" ]; then
+  ok "case6 trần thời gian bash cũng nằm trong \$HOME/.pi/agent/extensions (cả hai engine)"
+else
+  bad "case6 bash-timeout-guard.ts KHÔNG có trong \$HOME/.pi/agent/extensions — trần thời gian không có hiệu lực"
+fi
+if cmp -s "$REPO_ROOT/runners/pi/pi-extensions/bash-timeout-guard.ts" \
+          "$CASE_DIR/home/.pi/agent/extensions/bash-timeout-guard.ts"; then
+  ok "case6 bash-timeout-guard.ts copy nguyên byte (khớp runners/pi/pi-extensions/bash-timeout-guard.ts)"
+else
+  bad "case6 bash-timeout-guard.ts trong \$HOME khác bản trong repo (copy hỏng/rỗng)"
 fi
 # Nội dung phải là engine thật, không phải file rỗng: chứng minh copy nguyên vẹn
 # và nó khớp đúng file trong repo (một chiều, không phải "có file là xong").
