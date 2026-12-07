@@ -564,19 +564,25 @@ resolving.
 | Failure mode | the handler never throws — a throw in `tool_call` would **block** the tool (per the same docs), which is worse than no ceiling |
 
 **Symptom you will meet, and it is correct behaviour.** When the ceiling is hit,
-the tool call returns a **normal tool result with `exit_code 124`** (plus the
-output collected up to the cut) instead of hanging to the watchdog:
+the tool call returns a **normal tool result** instead of hanging to the watchdog.
+The exact shape is worth memorising because it is *not* what a plain `timeout`
+command produces — measured on `pi` 1.6.0 (HYP-393):
 
 ```
-Command timed out after 1200 seconds
-→ structuredContent: { output: "…", exit_code: 124, wall_time_seconds: 1200 }
+tool_execution_end:
+  content[0].text = "…collected output…\n\nCommand timed out after 1200 seconds"
+  details         = {}            ← NO exit_code
+  isError         = true
 ```
 
-`isError: true` + `exit_code 124` is **the mechanism working**, not a bug — the
-agent can read it and change approach. Do not “fix” it by raising the ceiling for
-everyone; pass an explicit `timeout` on the specific legitimate long command
-instead. A `setsid`/detached process the agent starts is outside this ceiling
-(see the risk list).
+`isError: true` plus the literal text `Command timed out after 1200 seconds` is
+**the mechanism working**, not a bug — the agent reads it and changes approach.
+An agent that ran its own `timeout 3 …` gets a *different* shape, the ordinary
+one, `exit_code: 124` + `wall_time_seconds: 3`; both mean “cut”, and a log
+showing `exit_code 124` is the latter, not this guard. Do not “fix” either by
+raising the ceiling for everyone; pass an explicit `timeout` on the specific
+legitimate long command instead. A `setsid`/detached process the agent starts is
+outside this ceiling (see the risk list).
 
 **Verify on a running pod** (read-only):
 
@@ -656,9 +662,11 @@ không thấy extension … (gỡ file này ⇒ test phải đỏ)`), and the Do
    non-traversable source directory removes the mechanism **silently**; the
    `pi_extensions` / `pi_extension` entrypoint lines and the per-process guard log
    are the only two places that show its absence.
-5. `exit_code 124` is indistinguishable from an agent's own `timeout 124`. Both
-   mean “cut”, and both require the same response — re-run smaller or pass a
-   longer explicit timeout.
+5. The result shape differs from a command's own `timeout`: this guard produces
+   `isError: true` + `Command timed out after 1200 seconds` with an **empty
+   `details`** (no `exit_code`), while `timeout 124` inside the command produces
+   `exit_code: 124`. Both mean “cut” and need the same response, but a dashboard
+   or script that reads `exit_code` will see `undefined` for the guard's cuts.
 
 ## 4. Image pull Secret for private GHCR
 
