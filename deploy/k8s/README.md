@@ -577,6 +577,12 @@ tool_execution_end:
 
 `isError: true` plus the literal text `Command timed out after 1200 seconds` is
 **the mechanism working**, not a bug — the agent reads it and changes approach.
+Measured end to end on real `pi` (HYP-393): a producer that never ends
+(`bash -c 'echo x; sleep 100000' | head -8`) returned in `durationMs = 1200102`
+(1200.1 s) with exactly that text, while the same command without the extension
+never returned at all. A shorter legitimate command is **not** cut: the same hook
+left `sleep 600` to finish with `exit_code: 0`, `wall_time_seconds: 600` — a
+ceiling is not a kill-on-sight.
 An agent that ran its own `timeout 3 …` gets a *different* shape, the ordinary
 one, `exit_code: 124` + `wall_time_seconds: 3`; both mean “cut”, and a log
 showing `exit_code 124` is the latter, not this guard. Do not “fix” either by
