@@ -376,7 +376,27 @@ Behaviour and limits:
   somewhere else; the entrypoint and the manifest must agree (a static test
   asserts the default does).
 
-### 3e-1. Classifier models (`classifiers.json`) — HYP-389
+### 3e-1. Extensions in the image — two files, and what each one does
+
+`runners/pi/pi-extensions/` holds **two** independent extensions. The Dockerfile
+copies the whole directory to `/usr/local/lib/pi-runner/pi-extensions/`, and
+`entrypoint.sh` (block `0d`) copies it again to
+`$HOME/.pi/agent/extensions/` — the only place Pi scans
+(`docs/extensions.md`; Pi reads `~/.pi/agent/extensions/*.ts` by filename order,
+nothing is declared in `settings.json`).
+
+| Extension | What it does | Configured by | Documented in |
+| --- | --- | --- | --- |
+| `router-classifier.ts` | registers the System One **classifier** provider (jev, clef-flash) so `codemode` scripts can classify instead of chat | ConfigMap key `classifiers.json` — **no rebuild** to add/remove/repricing a model | §3e-1a below |
+| `bash-timeout-guard.ts` | puts a **1200 s ceiling** on the bash tool so a hung command returns a tool result instead of hanging the run until the platform watchdog (~121 min) | nothing — the value is compiled into the file, changing it is a rebuild | §3e-1b below |
+
+Both are code, so both travel with the image; neither may live in `$HOME` in the
+image because `/home/agent/.pi` is a subPath of the PVC and would shadow it. Pi
+loads each file on its own: shipping one without the other changes nothing (they
+share no import and no config), and a file that fails to load only takes itself
+out — see the `pi_extension = …` line in §3e-1a for how to spot that.
+
+#### 3e-1a. Classifier models (`classifiers.json`) — HYP-389
 
 Optional, and independent of the two files above. A **classifier** (System One
 `/v1/systemone`: jev, clef-flash) answers typed questions about JSON state —
@@ -389,14 +409,14 @@ from an extension, never from `models.json`, so this feature is two halves:
 | config (`classifiers.json`) | **ConfigMap** `pi-models`, key `classifiers.json` | you, by editing JSON |
 
 Adding, removing or repricing a model is therefore a ConfigMap edit plus a
-`rollout restart` — **no image rebuild**. The extension is deliberately outside
+`rollout restart` — **no image rebuild**. Extensions are deliberately outside
 `$HOME` in the image: `/home/agent/.pi` is a subPath of the PVC, so an image file
 placed there would be shadowed by the volume.
 
-The directory holding the engine must stay **traversable** (`0755`):
+The directory holding **both** extensions must stay **traversable** (`0755`):
 `COPY --chmod=<X> <dir>/ <dst>/` applies `<X>` to the directory itself too, and a
 `0644` directory loses the search bit, so the entrypoint's `[ -f … ]` check fails
-for every file and the engine is silently never installed. `image_contract_test.sh`
+for every file and **both** engines are silently never installed. `image_contract_test.sh`
 asserts this statically (no docker needed) and again as uid 1000 on the built
 image — that is the bug the first CI run of this feature caught.
 
@@ -458,10 +478,16 @@ kubectl -n multica rollout restart statefulset/multica-agent   # kills running t
 **Verify** (log lines, no secrets in them):
 
 ```
-[entrypoint] pi_extensions   = /usr/local/lib/pi-runner/pi-extensions (1 file(s) → /home/agent/.pi/agent/extensions)
+[entrypoint] pi_extensions   = /usr/local/lib/pi-runner/pi-extensions (2 file(s) → /home/agent/.pi/agent/extensions)
+[entrypoint] pi_extension    = router-classifier.ts bash-timeout-guard.ts
 [entrypoint] pi_models       = /run/pi-models (3 file(s) → /home/agent/.pi/agent)
 [router-classifier] registered provider "router-classifier" api="router-classifier-systemone" models=[openrouter/typesafe/jev-1.14] → https://router.maobui.com/v1/systemone
 ```
+
+The second line is the one that catches a half-installed image: the total `2
+file(s)` stays green if the same file was copied twice, so the entrypoint lists
+the actual names. A `WARN: không copy được … (extension <name> sẽ không được
+load)` names the file that did not make it.
 
 A live smoke test from inside the pod (the only proof the router accepts the
 credential and the wire mapping; CI cannot do this, it has no key):
@@ -494,10 +520,145 @@ kubectl -n multica patch configmap pi-models --type=json \
 kubectl -n multica rollout restart statefulset/multica-agent
 ```
 
-Or roll back the image (`git revert <sha>` + the previous tag, §5) — the
-pre-HYP-389 image simply never copies the extension. Neither step requires
-removing `models.json`, `settings.json`, or `defaultTools: ["+codemode"]`: leaving
-codemode enabled with no classifier config does nothing.
+Note: dropping `classifiers.json` is enough for the classifier, because the
+*config* is what it reads. Rolling back the **image** instead (`git revert <sha>` +
+the previous tag, §5) does **not** by itself remove `router-classifier.ts` from
+`$HOME/.pi/agent/extensions/` — `/home/agent/.pi` is a PVC `subPath` and the
+entrypoint only copies files that exist in the image, never deletes stale ones. A
+rolled-back image therefore keeps loading the old extension until you remove the
+copy: `kubectl -n multica exec multica-agent-0 -- rm -f
+/home/agent/.pi/agent/extensions/router-classifier.ts` and then restart. Neither
+step requires removing `models.json`, `settings.json`, or `defaultTools:
+["+codemode"]`: leaving codemode enabled with no classifier config does nothing. But
+for the classifier this is mostly moot — dropping the ConfigMap key disables it
+without touching the file, whereas a *code* fix (like the bash ceiling) has no such
+switch.
+
+#### 3e-1b. Ceiling on the bash tool (`bash-timeout-guard.ts`) — HYP-392/HYP-393
+
+**Why it exists.** The bash tool schema in Pi says verbatim *“Timeout in seconds
+(optional, no default timeout)”*. A call without `timeout` has **no ceiling at
+all**: nothing kills it, no `tool_result` ever comes back, and the run stays
+silent until the platform watchdog cancels it (~121 minutes). Six runs died that
+way with the same signature — the last message was a `tool_use` with no
+`tool_result` (Engineer HYP-390 `llama-server … 2>&1 | head -8`, Engineer
+HYP-369, CTO HYP-364, QA HYP-178, QA HYP-133, one more Engineer run). The shape
+that kills is a producer printing **fewer lines than the pipe asks for**, so
+`head -N` never sees EOF and the call never returns.
+
+**Mechanism — it edits a field, it does not wrap the string.** The extension hooks
+`tool_call`, and when the tool is `bash` and the model did not supply a usable
+`timeout` it sets `event.input.timeout = 1200`. `event.input` is mutable and the
+mutation reaches the tool (`docs/extensions.md` §`tool_call`). It **never**
+rewrites `command`: wrapping the string in `timeout 1200 …` would silently break
+pipelines, heredocs and `&&` chains — the wrapper becomes the pipeline's last
+element, `$?` no longer belongs to the command, and shell functions stop
+resolving.
+
+| Rule | Value / behaviour |
+| --- | --- |
+| Default ceiling | **1200 s (20 min)** — wide enough for real long work (`cargo build`, `npm ci`, bulk CUDA build), ~6× below the ~121 min watchdog so an invisible hang becomes a visible result |
+| Filled only when absent | `timeout` missing / `null` / `NaN` / `Infinity` / `<= 0` / not a number (e.g. the string `"1200"`) ⇒ set to 1200 |
+| Explicit value wins | `timeout: 30` and `timeout: 7200` are left byte-for-byte alone, **including values longer than the default** — the ceiling is a floor against *silence*, not a policy against long work |
+| Other tools | untouched (`read`, `write`, `edit`, `codemode`, … never see this hook act) |
+| Failure mode | the handler never throws — a throw in `tool_call` would **block** the tool (per the same docs), which is worse than no ceiling |
+
+**Symptom you will meet, and it is correct behaviour.** When the ceiling is hit,
+the tool call returns a **normal tool result with `exit_code 124`** (plus the
+output collected up to the cut) instead of hanging to the watchdog:
+
+```
+Command timed out after 1200 seconds
+→ structuredContent: { output: "…", exit_code: 124, wall_time_seconds: 1200 }
+```
+
+`isError: true` + `exit_code 124` is **the mechanism working**, not a bug — the
+agent can read it and change approach. Do not “fix” it by raising the ceiling for
+everyone; pass an explicit `timeout` on the specific legitimate long command
+instead. A `setsid`/detached process the agent starts is outside this ceiling
+(see the risk list).
+
+**Verify on a running pod** (read-only):
+
+```bash
+kubectl -n multica exec -it multica-agent-0 -- bash -lc 'ls -1 $HOME/.pi/agent/extensions/'
+# must list BOTH router-classifier.ts and bash-timeout-guard.ts
+
+kubectl -n multica logs multica-agent-0 | grep -E 'pi_extensions|pi_extension '
+# [entrypoint] pi_extensions   = /usr/local/lib/pi-runner/pi-extensions (2 file(s) → /home/agent/.pi/agent/extensions)
+# [entrypoint] pi_extension    = router-classifier.ts bash-timeout-guard.ts
+```
+
+If `ls` shows only one file, the image predates HYP-392 or the copy failed — the
+`WARN: không copy được …` line names the file. The per-session proof it actually
+fires is one line on stderr, printed once per Pi process and **never** containing
+the command text:
+
+```
+[bash-timeout-guard] không có timeout tường minh → đặt trần 1200s
+```
+
+**Rollback** — remove the file, rebuild, push, roll out:
+
+```bash
+git rm runners/pi/pi-extensions/bash-timeout-guard.ts
+# the Dockerfile asserts this file exists, so a bare delete FAILS THE BUILD by design
+# ⇒ revert the whole commit instead of dropping one file out of it:
+git revert <HYP-392 sha>        # then rebuild + push the tag, §5
+kubectl -n multica set image statefulset/multica-agent pi=<new-tag>   # or apply the manifest, §6
+```
+
+Consequences, stated plainly: every run goes back to the pre-HYP-390 risk — a
+hung bash call is invisible again and only the platform watchdog (~121 min) ends
+it, with no `tool_result`.
+
+**One step needed that the image rollback does NOT do.** `/home/agent/.pi` is a
+`subPath` of the PVC (see the StatefulSet comment, `mountPath: /home/agent/.pi`),
+and `entrypoint.sh` block `0d` only **copies files that exist in the image** — it
+never deletes a file that is no longer there. So after rolling the image back, the
+`bash-timeout-guard.ts` copied into the PVC by a **previous** container start is
+still on `/home/agent/.pi/agent/extensions/` and Pi will still load it: the
+ceiling stays active and the rollback silently does nothing. No ConfigMap is
+involved either way — the file is code, not config.
+
+```bash
+# 2. remove the stale copy from the PVC, then restart (order matters: remove first)
+kubectl -n multica exec multica-agent-0 -- rm -f /home/agent/.pi/agent/extensions/bash-timeout-guard.ts
+kubectl -n multica rollout restart statefulset/multica-agent
+# verify it is gone:
+kubectl -n multica exec multica-agent-0 -- ls -1 /home/agent/.pi/agent/extensions/
+#   → only router-classifier.ts
+```
+
+(Apply that `exec rm` per pod/ordinal, or once per PVC if you recreate them.) The
+same caveat applies in reverse and is why the *deploy* path needs a `rollout
+restart` rather than a file copy: nothing outside the image can add the file
+either.
+
+The offline test is what catches the mechanism going missing: `bash
+runners/pi/tests/bash_timeout_extension_test.sh` **fails** when the mechanism is
+gone (`RESULT: FAIL`, exit 1 — 17 assertions red with the fill line removed, 18
+with the handler reduced to `return`; deleting the file is caught too: `FAIL:
+không thấy extension … (gỡ file này ⇒ test phải đỏ)`), and the Dockerfile
+`ENGINE_DIR` assert fails the build as a second gate.
+
+**Remaining risks — honest list:**
+
+1. The ceiling only applies to Pi's **bash tool**. A process the agent detaches
+   itself (`setsid`, `nohup … &`, a daemon inside a run) is not covered; the
+   platform watchdog is still the last line for those.
+2. The **platform watchdog** is still layer two. If the extension is not loaded at
+   all, nothing here helps.
+3. A model that passes a **very large explicit `timeout`** defeats the ceiling —
+   intentional (a real CUDA build must not be cut), but it means the guard is not
+   a hard policy.
+4. The ceiling only exists while Pi **loads** the file. A broken copy or a
+   non-traversable source directory removes the mechanism **silently**; the
+   `pi_extensions` / `pi_extension` entrypoint lines and the per-process guard log
+   are the only two places that show its absence.
+5. `exit_code 124` is indistinguishable from an agent's own `timeout 124`. Both
+   mean “cut”, and both require the same response — re-run smaller or pass a
+   longer explicit timeout.
 
 ## 4. Image pull Secret for private GHCR
 
@@ -814,14 +975,15 @@ No docker and no root needed for the entrypoint behaviour test:
 
 ```bash
 bash -n runners/pi/entrypoint.sh
-bash runners/pi/tests/entrypoint_test.sh   # behaviour + preflight pi-agent + pi-models + classifier-extension cases, stubs only
+bash runners/pi/tests/entrypoint_test.sh   # behaviour + preflight pi-agent + pi-models + extension cases (2 file(s), one copy failing), stubs only
 bash runners/pi/tests/classifier_extension_test.sh  # classifier engine offline (inject fetch); add --require-pi to insist on the real-Pi load test
+bash runners/pi/tests/bash_timeout_extension_test.sh  # bash ceiling offline (fake pi + stub module resolver, no npm/network); red when the mechanism is removed — BASH_TIMEOUT_EXTENSION=<mutant> for the mutation check; add --require-pi to insist on the real-Pi load test
 bash runners/pi/tests/media_toolchain_test.sh <image>              # ffmpeg gated / ffprobe not (needs docker)
 bash runners/pi/tests/media_toolchain_test.sh <image> --expect-missing  # negative control, must fail on a bare base image
 bash runners/pi/tests/rust_toolchain_test.sh <image>               # Rust: build/test/fmt/clippy + gdb, gated (needs docker)
 bash runners/pi/tests/rust_toolchain_test.sh <image> --expect-missing    # negative control, must fail on a bare base image
 bash runners/pi/tests/rust_dist_checksums.sh arm64                 # bảng sha trong Dockerfile vs tarball thật (no docker)
-shellcheck runners/pi/entrypoint.sh runners/pi/tests/media_toolchain_test.sh runners/pi/tests/rust_toolchain_test.sh runners/pi/tests/rust_dist_checksums.sh runners/pi/tests/classifier_extension_test.sh
+shellcheck runners/pi/entrypoint.sh runners/pi/tests/media_toolchain_test.sh runners/pi/tests/rust_toolchain_test.sh runners/pi/tests/rust_dist_checksums.sh runners/pi/tests/classifier_extension_test.sh runners/pi/tests/bash_timeout_extension_test.sh
 actionlint .github/workflows/build-pi-runner.yml
 kubeconform -strict -summary deploy/k8s/pi-runner.yaml
 kubeconform -strict -summary deploy/k8s/pi-runner-statefulset.yaml
