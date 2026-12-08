@@ -13,7 +13,15 @@
 #    router is not a fixture: a network test would be flaky and would fail for
 #    reasons unrelated to this code. `fetch` is injected, and the request /
 #    response shapes below are the ones probed on the real service in HYP-365
-#    (`{"type":"bool"}` → 400 invalid_union; `noul` answer → `probability`).
+#    (`{"type":"bool"}` → 400 invalid_union).
+#
+#    Wire facts CORRECTED in HYP-410: a System One answer carries its value in a
+#    field named after the answer `type`, i.e. the captured body is
+#    `{"answers":{"<id>":{"type":"noul","noul":0.93}}}` — there is NO
+#    `probability`/`confidence` key. HYP-365 read that as `probability`, the
+#    extension was written to match, and `bool` therefore failed closed on the
+#    real service (see section 6b: those cases pass the captured shape verbatim
+#    and go red if the `answer[type]` read is removed from mapAnswer).
 #    Evidence level is therefore "verified offline against the wire spec", not
 #    "verified against the live service". The live smoke test is one command in
 #    deploy/k8s/README.md §3e.
@@ -310,6 +318,123 @@ const BOOL_QUESTION = {
   } else {
     bad("classify: kết quả nêu sai provider/model");
   }
+}
+
+// ── 6b. response THẬT của `POST /v1/systemone` (HYP-410) ──────────────────
+//
+// Ba body dưới đây là hình dạng capture từ service thật, không phải hình dạng
+// mà một người đoán rằng service sẽ trả: giá trị nằm ở field TRÙNG TÊN type
+// (`noul`, `score`), và `noul` KHÔNG có `probability`. Trước HYP-410 test cũ
+// stub `{type:"noul", probability:0.93}` — service không bao giờ trả vậy — nên
+// suite xanh mà `bool` vẫn fail-closed. Mọi case ở đây đỏ nếu gỡ nhánh
+// `answer[type]` (mutation check trong PR): đây là mục đích tồn tại của nó.
+const REAL_WIRE = {
+  noul: { type: "noul", noul: 0.93 },
+  noulFail: { type: "noul", noul: 0.02 },
+  choice: { type: "choice", choice: "block", probabilities: { block: 0.48, allow: 0.34, warn: 0.18 }, confidence: 0.48 },
+  score: { type: "score", score: 1.26, confidence: 0.47 },
+};
+
+{
+  const { registered } = await load({ home: newHome(), config: CONFIG, env: { ROUTER_API_KEY: "test-key-value" } });
+  const classify = classifierOf(registered[0]);
+  const model = { id: "openrouter/typesafe/jev-1.14", provider: "router-classifier" };
+
+  // AC1 — `bool` hỏi qua wire `noul`, trả hình dạng thật ⇒ stop + đúng giá trị.
+  stubFetch(jsonResponse({ answers: { verdict: REAL_WIRE.noul } }));
+  const pass = await classify(model, { state: { diff: "diff" }, questions: BOOL_QUESTION }, {});
+  if (pass.stopReason === "stop") ok("bool + body thật {type:noul,noul:0.93}: stopReason = stop");
+  else bad(`bool + body thật: stopReason = ${pass.stopReason} (${pass.errorMessage})`);
+  if (pass.answers.verdict?.type === "bool" && Math.abs(pass.answers.verdict.probability - 0.93) < 1e-9) {
+    ok("bool + body thật: noul 0.93 → probability 0.93 (đúng field cùng tên type)");
+  } else {
+    bad(`bool + body thật: answer sai (${JSON.stringify(pass.answers.verdict)})`);
+  }
+
+  // Hai câu trả lời noul khác nhau phải cho hai kết quả khác nhau — nếu không,
+  // "đọc thêm một field" có thể vô tình luôn trả cùng một hằng số.
+  stubFetch(jsonResponse({ answers: { verdict: REAL_WIRE.noulFail } }));
+  const fail = await classify(model, { state: { diff: "diff" }, questions: BOOL_QUESTION }, {});
+  if (fail.answers.verdict?.type === "bool" && Math.abs(fail.answers.verdict.probability - 0.02) < 1e-9) {
+    ok("bool + body thật (noul 0.02): phân biệt được với noul 0.93");
+  } else {
+    bad(`bool + noul 0.02: answer sai (${JSON.stringify(fail.answers.verdict)})`);
+  }
+
+  // D1 — `probability` (nếu có) thắng field cùng tên type, và `confidence` xếp sau.
+  stubFetch(jsonResponse({ answers: { verdict: { type: "noul", probability: 0.4, confidence: 0.7, noul: 0.9 } } }));
+  const prec = await classify(model, { state: {}, questions: BOOL_QUESTION }, {});
+  if (Math.abs(prec.answers.verdict?.probability - 0.4) < 1e-9) {
+    ok("bool precedence: probability > confidence > answer[type] (0.4 thắng 0.7/0.9)");
+  } else {
+    bad(`bool precedence: lấy ${prec.answers.verdict?.probability}, phải là 0.4`);
+  }
+  stubFetch(jsonResponse({ answers: { verdict: { type: "noul", confidence: 0.7, noul: 0.9 } } }));
+  const conf = await classify(model, { state: {}, questions: BOOL_QUESTION }, {});
+  if (Math.abs(conf.answers.verdict?.probability - 0.7) < 1e-9) {
+    ok("bool precedence: không có probability ⇒ confidence 0.7 thắng answer[type] 0.9");
+  } else {
+    bad(`bool precedence (confidence): lấy ${conf.answers.verdict?.probability}, phải là 0.7`);
+  }
+
+  // AC4 — D4 fail-closed: thiếu giá trị hoặc giá trị không phải số vẫn là error.
+  const valueless = [
+    ["noul không có giá trị", { type: "noul" }],
+    ["noul là object", { type: "noul", noul: { value: 0.93 } }],
+    ["noul là chuỗi", { type: "noul", noul: "0.93" }],
+    ["noul là NaN (không phải JSON hợp lệ nhưng vẫn phải chịu được)", { type: "noul", noul: null }],
+  ];
+  for (const [label, answer] of valueless) {
+    stubFetch(jsonResponse({ answers: { verdict: answer } }));
+    let threw;
+    let result;
+    try {
+      result = await classify(model, { state: {}, questions: BOOL_QUESTION }, {});
+    } catch (error) {
+      threw = error;
+    }
+    if (threw) {
+      bad(`${label}: classify THROW (${threw}) — phải fail-closed`);
+      continue;
+    }
+    if (result.stopReason === "error" && Object.keys(result.answers).length === 0) {
+      ok(`${label}: stopReason=error + answers rỗng (fail-closed, không throw)`);
+    } else {
+      bad(`${label}: ${result.stopReason} answers=${JSON.stringify(result.answers)}`);
+    }
+    if (typeof result.errorMessage === "string" && result.errorMessage.includes("verdict")) {
+      ok(`${label}: errorMessage nêu đúng câu hỏi không map được`);
+    } else {
+      bad(`${label}: errorMessage sai (${result.errorMessage})`);
+    }
+  }
+
+  // D2 — hình dạng thật của `choice` vẫn map nguyên vẹn (không hồi quy).
+  const choiceQuestion = { pick: { type: "choice", instructions: "Verdict?", options: ["block", "allow", "warn"] } };
+  stubFetch(jsonResponse({ answers: { pick: REAL_WIRE.choice } }));
+  const choice = await classify(model, { state: {}, questions: choiceQuestion }, {});
+  if (choice.stopReason === "stop" && choice.answers.pick?.type === "choice" && choice.answers.pick.choice === "block") {
+    ok("choice + body thật: stop, choice = block");
+  } else {
+    bad(`choice + body thật: ${choice.stopReason} answers=${JSON.stringify(choice.answers)}`);
+  }
+  if (choice.answers.pick?.probabilities?.block === 0.48 && Math.abs(choice.answers.pick?.confidence - 0.48) < 1e-9) {
+    ok("choice + body thật: giữ probabilities + confidence");
+  } else {
+    bad(`choice + body thật: probabilities/confidence sai (${JSON.stringify(choice.answers.pick)})`);
+  }
+
+  // D2 — hình dạng thật của `score` cũng vậy.
+  const scoreQuestion = { risk: { type: "score", instructions: "How risky?" } };
+  stubFetch(jsonResponse({ answers: { risk: REAL_WIRE.score } }));
+  const score = await classify(model, { state: {}, questions: scoreQuestion }, {});
+  if (score.stopReason === "stop" && Math.abs(score.answers.risk?.score - 1.26) < 1e-9) {
+    ok("score + body thật: stop, score = 1.26");
+  } else {
+    bad(`score + body thật: ${score.stopReason} answers=${JSON.stringify(score.answers)}`);
+  }
+  if (Math.abs(score.answers.risk?.confidence - 0.47) < 1e-9) ok("score + body thật: giữ confidence");
+  else bad(`score + body thật: confidence sai (${JSON.stringify(score.answers.risk)})`);
 }
 
 // ── 7. thiếu credential → fail-closed, KHÔNG gọi mạng ─────────────────────
