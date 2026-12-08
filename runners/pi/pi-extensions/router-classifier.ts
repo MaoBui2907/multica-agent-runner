@@ -379,7 +379,15 @@ function mapAnswer(answer: unknown, wire: Wire): Answer | undefined {
 	if (!target) return undefined;
 
 	if (target === "bool") {
-		const probability = asNumber(answer.probability) ?? asNumber(answer.confidence);
+		// System One answers carry the value in a field named after the answer type
+		// (`{"type":"noul","noul":0.93}`), not in `probability`. Reading the echoed
+		// type key LAST keeps a real `probability`/`confidence` authoritative, and the
+		// `asNumber` guard keeps the branch fail-closed when the value is absent or
+		// not a number (AC4).
+		const probability =
+			asNumber(answer.probability) ??
+			asNumber(answer.confidence) ??
+			asNumber(type ? answer[type] : undefined);
 		if (probability === undefined) return undefined;
 		return { type: "bool", probability: clamp01(probability) };
 	}
