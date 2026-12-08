@@ -5,7 +5,8 @@
     "Thêm/đổi model = sửa file này + `kubectl rollout restart`; KHÔNG cần build lại image.",
     "apiKey chỉ được là tham chiếu env ($ROUTER_API_KEY) — không bao giờ dán key thật vào đây.",
     "Model id PHẢI giữ prefix provider (openrouter/…): router chọn credential theo tiền tố.",
-    "jev cho quyết định gate; clef-flash rẻ hơn nhưng đã đo là cho qua diff có API key cứng 8/8 lần — chỉ dùng để phân loại rẻ, không dùng cho gate."
+    "jev cho quyết định gate; clef-flash rẻ hơn nhưng đã đo là cho qua diff có API key cứng 8/8 lần — chỉ dùng để phân loại rẻ, không dùng cho gate.",
+    "Answer của System One mang giá trị trong field TRÙNG TÊN type (`{\"type\":\"noul\",\"noul\":0.93}`), không phải `probability`; engine đọc `answer.type` làm khoá cuối cùng nên `noul` → `bool` map được (HYP-410)."
   ],
   "providers": {
     "router-classifier": {

@@ -449,6 +449,11 @@ Rules the engine enforces, and the warnings it prints when you break them:
 - `wire.questionTypeMap` / `wire.answerTypeMap` translate Pi's question/answer
   types to the service's. `bool → noul` is **required** for System One; without
   it the service answers `400 invalid_union`. Omit `wire` for a passthrough.
+  Coming back the other way, the service puts a `noul` answer's value in a field
+  named after the answer type — `{"type":"noul","noul":0.93}`, with no
+  `probability` key — so the engine reads `probability`, then `confidence`, then
+  `answer[type]`. A value that is missing or not a number still fails closed
+  (`stopReason: "error"`, `answers: {}`) instead of guessing (HYP-410).
 - `.ts`/JSON syntax errors, a missing `providers` object or a broken provider do
   not stop the container: each is a WARN in the log and the rest keeps working.
 
