@@ -60,6 +60,10 @@ PI_EXTENSIONS_SRC="${PI_EXTENSIONS_SRC:-/usr/local/lib/pi-runner/pi-extensions}"
 log "multica=$(multica version 2>/dev/null || echo unknown)"
 log "pi=$(pi --version 2>/dev/null || echo MISSING) path=$(command -v pi 2>/dev/null || echo MISSING)"
 log "pi-bolt=$(pi-bolt --version 2>/dev/null || echo MISSING) path=$(command -v pi-bolt 2>/dev/null || echo MISSING)"
+# HYP-426: Playwright + Chromium nằm sẵn trong image. Chỉ để QUAN SÁT (fail-soft,
+# không die): một pod chạy image cũ sẽ in MISSING và người vận hành biết ngay vì
+# sao task phải tự cài browser, thay vì đoán.
+log "playwright=$(playwright --version 2>/dev/null || echo MISSING) path=$(command -v playwright 2>/dev/null || echo MISSING)"
 
 # On failure print enough context to diagnose without another round-trip:
 # PATH, identity and where `pi` actually resolves to.
