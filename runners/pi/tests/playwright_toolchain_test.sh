@@ -99,10 +99,49 @@ docker image inspect "$IMAGE" >/dev/null 2>&1 || {
 }
 
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/pw-toolchain.XXXXXX")
-cleanup() { chmod -R u+rwX "$TMP" 2>/dev/null || true; rm -rf "$TMP" 2>/dev/null || true; }
+cleanup() { rm -rf "$TMP" 2>/dev/null || true; }
 trap cleanup EXIT
 
-cat > "$TMP/probe.js" <<'JS'
+# Script probe đi qua STDIN (`docker run -i … sh -s`), KHÔNG bind mount.
+#
+# Vì sao: run CI đầu (48314994918) đỏ ở đúng bước này. `mktemp -d` tạo thư mục 0700
+# thuộc user của CI (uid 1001 trên runner GitHub); bind mount giữ nguyên mode/owner
+# đó nên uid 1000 TRONG container không traverse được `/probe`, `sh /probe/probe.sh`
+# chết ngay, và vì stderr của docker bị nuốt nên log chỉ có "docker run thất bại".
+# Truyền qua stdin thì cả lớp lỗi quyền đó biến mất và không có file nào của host
+# lọt vào container.
+#
+# `timeout 120` TRONG container: một Chromium headless hỏng không được treo job CI
+# (và không được treo run của người chạy test). Probe chỉ GOM FACT, không quyết
+# định PASS/FAIL — việc đó thuộc script này.
+PROBE=$(cat <<'PROBE_SH'
+set -u
+printf 'uid=%s\n' "$(id -u)"
+printf 'browsers_path_env=%s\n' "${PLAYWRIGHT_BROWSERS_PATH:-}"
+printf 'node_path_env=%s\n' "${NODE_PATH:-}"
+if command -v playwright >/dev/null 2>&1; then
+  printf 'cli_path=%s\n' "$(command -v playwright)"
+else
+  printf 'cli_path=\n'
+fi
+if command -v playwright >/dev/null 2>&1 && playwright --version >/dev/null 2>&1; then
+  printf 'cli_rc=0\n'
+  printf 'cli_version=%s\n' "$(playwright --version 2>/dev/null | head -n 1)"
+else
+  printf 'cli_rc=1\n'
+  printf 'cli_version=\n'
+fi
+if [ -d "${PLAYWRIGHT_BROWSERS_PATH:-/nonexistent}" ]; then
+  printf 'browsers_dir=1\n'
+else
+  printf 'browsers_dir=0\n'
+fi
+if [ -e "$HOME/.cache/ms-playwright" ]; then
+  printf 'home_cache=1\n'
+else
+  printf 'home_cache=0\n'
+fi
+cat > /tmp/pw-probe.js <<'JS'
 // In mỗi fact một dòng key=value; KHÔNG bao giờ throw ra ngoài (probe phải luôn
 // trả về đủ dòng để script ngoài phân biệt được "thiếu gì").
 const out = (k, v) => console.log(`${k}=${v}`);
@@ -157,56 +196,29 @@ const firstLine = (e) => String((e && e.message) || e).split('\n')[0].slice(0, 1
   }
 })();
 JS
-chmod 0644 "$TMP/probe.js"
-
-# `timeout 120` TRONG container: một Chromium headless hỏng không được treo job CI
-# (và không được treo run của người chạy test). probe.sh chỉ gom fact, không
-# quyết định PASS/FAIL — việc đó thuộc script này.
-cat > "$TMP/probe.sh" <<'SH'
-set -u
-printf 'uid=%s\n' "$(id -u)"
-printf 'browsers_path_env=%s\n' "${PLAYWRIGHT_BROWSERS_PATH:-}"
-printf 'node_path_env=%s\n' "${NODE_PATH:-}"
-if command -v playwright >/dev/null 2>&1; then
-  printf 'cli_path=%s\n' "$(command -v playwright)"
-else
-  printf 'cli_path=\n'
-fi
-if command -v playwright >/dev/null 2>&1 && playwright --version >/dev/null 2>&1; then
-  printf 'cli_rc=0\n'
-  printf 'cli_version=%s\n' "$(playwright --version 2>/dev/null | head -n 1)"
-else
-  printf 'cli_rc=1\n'
-  printf 'cli_version=\n'
-fi
-if [ -d "${PLAYWRIGHT_BROWSERS_PATH:-/nonexistent}" ]; then
-  printf 'browsers_dir=1\n'
-else
-  printf 'browsers_dir=0\n'
-fi
-if [ -e "$HOME/.cache/ms-playwright" ]; then
-  printf 'home_cache=1\n'
-else
-  printf 'home_cache=0\n'
-fi
 if command -v node >/dev/null 2>&1; then
-  timeout 120 node /probe/probe.js 2>/tmp/pw-probe.err || true
+  timeout 120 node /tmp/pw-probe.js 2>/tmp/pw-probe.err || true
 else
   printf 'require_rc=1\n'
   printf 'require_err=node missing\n'
 fi
-SH
-chmod 0755 "$TMP/probe.sh"
+PROBE_SH
+)
 
 # Một container, mỗi fact một dòng. `--network none` là điều kiện AC1: không cài
-# gì thêm, không tải gì thêm.
-probe=$(docker run --rm --user 1000:1000 --network none \
+# gì thêm, không tải gì thêm. stderr của docker KHÔNG được nuốt — lần đầu step này
+# đỏ mà log không có lý do, và phải mất thêm một run CI mới biết vì sao.
+probe_err="$TMP/docker.err"
+probe=$(printf '%s\n' "$PROBE" | docker run --rm -i --user 1000:1000 --network none \
   -e HOME=/home/agent \
-  --mount "type=bind,src=$TMP,dst=/probe,readonly" \
-  --entrypoint sh "$IMAGE" /probe/probe.sh 2>/dev/null) || {
+  --entrypoint sh "$IMAGE" -s 2>"$probe_err") || {
   echo "PLAYWRIGHT-TOOLCHAIN: FAIL (docker run thất bại với $IMAGE)" >&2
+  echo "  stderr: $(tail -n 5 "$probe_err" 2>/dev/null | tr '\n' ' ')" >&2
   exit 1
 }
+if [ -s "$probe_err" ]; then
+  echo "INFO  stderr của container (không quyết định PASS/FAIL): $(tail -n 3 "$probe_err" | tr '\n' ' ')"
+fi
 
 field() { printf '%s\n' "$probe" | sed -n "s/^$1=//p"; }
 
