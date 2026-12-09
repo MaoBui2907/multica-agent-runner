@@ -679,6 +679,55 @@ không thấy extension … (gỡ file này ⇒ test phải đỏ)`), and the Do
    `exit_code: 124`. Both mean “cut” and need the same response, but a dashboard
    or script that reads `exit_code` will see `undefined` for the guard's cuts.
 
+## 3f. Playwright + headless browser (HYP-426)
+
+The image ships Playwright **1.65.2** plus **Chromium** (browser + system libs),
+so a task never installs anything. Keep this pin in sync with
+`ARG PLAYWRIGHT_VERSION` in `runners/pi/Dockerfile` — that ARG is the single
+source of truth, and the contract test reads it from there.
+
+| | |
+| --- | --- |
+| Package | `/usr/local/lib/node_modules` (root-owned) |
+| Browsers | `/usr/local/lib/pi-runner/playwright-browsers`, **outside `$HOME`** |
+| Why outside `$HOME` | `/home/agent/.pi` is a PVC subPath (§3b): anything baked there is shadowed by the volume at run time |
+| `require()` | works from any workspace via `NODE_PATH=/usr/local/lib/node_modules` |
+| Browsers NOT installed | Firefox, WebKit (out of scope) |
+
+### `/dev/shm`: no manifest change, launch flags instead
+
+The pods keep the **default `/dev/shm` (64 MiB)** and run with
+`memory.oom.group=1` + `memory.swap.max=0` (§7, §8). Chromium writes shared memory
+there by default, which is the usual "Target closed / page crashed" cause in
+containers — and a browser that grows can take the whole runner's tasks down.
+
+This issue deliberately **does not** add a `/dev/shm` `emptyDir` to
+`pi-runner-statefulset.yaml`: that changes the production workload shape (and its
+contract test) for a problem that launch flags solve. Tasks must launch with:
+
+```js
+chromium.launch({ headless: true, args: ['--disable-dev-shm-usage', '--no-sandbox'] })
+```
+
+If a consumer cannot pass launch args (an MCP server that owns the launch), that
+is a **separate issue**: add a `emptyDir` at `/dev/shm` to the StatefulSet, update
+`deploy/k8s/tests/statefulset_manifest_test.sh` in the same PR, and roll out in a
+quiet window (§6, §9) — do not do it silently here.
+
+### Rollback
+
+Nothing in the workload changes: Playwright only exists inside the image. To go
+back, pin the previous image tag on the live workload (same shape as §9):
+
+```bash
+kubectl -n multica set image statefulset/multica-agent \
+  pi-runner=ghcr.io/maobui2907/multica-agent-runner/pi:sha-<previous-short7>
+```
+
+Reverting the commit in git is the other half (`git revert <sha-of-this-pr>`);
+the old image has no Playwright, so tasks that need a browser fail fast instead
+of silently downloading one.
+
 ## 4. Image pull Secret for private GHCR
 
 The GHCR package is private, so the kubelet needs credentials to pull it. This

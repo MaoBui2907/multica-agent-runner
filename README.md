@@ -147,6 +147,64 @@ The fix is a here-string, which has no writer process to lose: `grep -qE -- "$pa
 any contract test. It catches that shape only — not every race, and not `SIGPIPE`
 hidden inside a helper function.
 
+## Playwright + headless browser
+
+Playwright **and** Chromium are baked into the image (HYP-426): a clean run uses
+them immediately — no `npm install`, no `playwright install`, no network.
+
+```bash
+node -e 'const {chromium}=require("playwright");(async()=>{const b=await chromium.launch({args:["--disable-dev-shm-usage","--no-sandbox"]});const p=await b.newPage();await p.setContent("<h1>ok</h1>");console.log(await p.title());await b.close();})()'
+playwright --version          # CLI, /usr/local/bin/playwright (not gated)
+```
+
+| | |
+| --- | --- |
+| Version | pinned `PLAYWRIGHT_VERSION` in the Dockerfile (**1.65.2**); the Chromium build is the revision that Playwright pins for that version |
+| Package | global npm install at `/usr/local/lib/node_modules`, root-owned (agent cannot self-update it) |
+| Browsers | `PLAYWRIGHT_BROWSERS_PATH=/usr/local/lib/pi-runner/playwright-browsers` — **outside `$HOME`**, because `/home/agent/.pi` is a PVC subPath in production and would shadow anything baked there |
+| `require()` | `NODE_PATH=/usr/local/lib/node_modules`, so `require("playwright")` works from **any** workspace directory. Local `node_modules` still wins — `NODE_PATH` is searched last |
+| Installed | **Chromium only** (browser + system libs via `playwright install --with-deps`) |
+| Not installed | Firefox, WebKit — deliberately out of scope; add them only if a real need appears |
+| Not gated | `playwright` is *not* behind `build-gate`: launching a browser is agent work, not a heavy build, and queueing it behind `npm install` would just stall runs |
+| Offline | everything is in the image; `playwright install` at run time is unnecessary and must not be needed |
+
+### Launch flags you must pass
+
+Production pods keep the default `/dev/shm` (64 MiB) and run with
+`memory.oom.group=1`, so one runaway browser can take the whole runner down.
+Launch with:
+
+```js
+chromium.launch({ headless: true, args: ['--disable-dev-shm-usage', '--no-sandbox'] })
+```
+
+`--disable-dev-shm-usage` moves Chromium's shared memory off `/dev/shm` (the
+usual "page crashes / target closed" cause in containers); `--no-sandbox` is
+Playwright's default for `chromiumSandbox: false`, spelled out here because the
+pod runs `runAsNonRoot` without extra capabilities. The image contract launches
+with exactly these flags, so a flag set that stops working fails CI instead of
+failing in a task.
+
+### Limits
+
+- Chromium only; no Firefox/WebKit, no GPU, no `channel: 'chrome'` (that expects
+  a system Chrome, which this image does not have).
+- No browser is started for you: a script must launch and **close** it. A browser
+  left open keeps memory in the cgroup until the memory brake kills it.
+- Not a test framework: no `@playwright/test` runner config, no reporters, no
+  fixtures — just the library plus one browser.
+
+### Changing the version
+
+Bump `ARG PLAYWRIGHT_VERSION` in `runners/pi/Dockerfile` and re-run the contract:
+`bash runners/pi/tests/playwright_toolchain_test.sh pi-runner:local` reads the pin
+**from the Dockerfile**, so the test and the image cannot drift apart. Keep
+`deploy/k8s/README.md` §3f in sync (the Dockerfile comment points there).
+
+Acceptance on the real image is `runners/pi/tests/playwright_toolchain_test.sh`
+(uid 1000, `--network none`, real launch + screenshot, plus an `--expect-missing`
+negative control on the bare base image), wired into the `image-contract` job.
+
 ## TTS (text → audio)
 
 Offline text-to-speech at `/usr/local/bin/tts`. No network, no API key, no GPU:

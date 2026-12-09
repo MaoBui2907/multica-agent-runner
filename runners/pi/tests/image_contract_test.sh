@@ -80,6 +80,34 @@ else
   bad "entrypoint không còn default RUNNER_ENV_FILE=\${RUNNER_ENV_FILE:-$ENV_DST}"
 fi
 
+# ── Playwright + Chromium headless (HYP-426) ──────────────────
+# Guard TĨNH, không cần docker: ba thứ dưới đây là thứ mà một image "trông giống
+# có Playwright" vẫn thiếu, và cả ba chỉ lộ ra ở runtime trên cluster:
+#   * pin không có / là `latest`  ⇒ không có gì để rollback, image trôi;
+#   * browser nằm trong \$HOME    ⇒ bị PVC subPath che mất ở production;
+#   * thiếu NODE_PATH             ⇒ agent vẫn phải `npm install` ở từng run, tức
+#     issue không được giải quyết dù image có browser.
+if grep -qE '^ARG PLAYWRIGHT_VERSION=[0-9]+\.[0-9]+\.[0-9]+$' "$DOCKERFILE"; then
+  ok "Dockerfile: Playwright được pin bằng bản phát hành cụ thể (không latest)"
+else
+  bad "Dockerfile: thiếu 'ARG PLAYWRIGHT_VERSION=x.y.z' — không pin thì không rollback được và image trôi"
+fi
+if grep -qE '^ENV PLAYWRIGHT_BROWSERS_PATH=/usr/local/lib/pi-runner/playwright-browsers$' "$DOCKERFILE"; then
+  ok "Dockerfile: browser nằm ngoài \$HOME (không bị PVC subPath che)"
+else
+  bad "Dockerfile: PLAYWRIGHT_BROWSERS_PATH không trỏ /usr/local/lib/pi-runner/playwright-browsers — browser trong \$HOME sẽ bị volume che ở production"
+fi
+if grep -qE '^ENV NODE_PATH=/usr/local/lib/node_modules$' "$DOCKERFILE"; then
+  ok "Dockerfile: NODE_PATH trỏ global node_modules (require('playwright') không cần npm install)"
+else
+  bad "Dockerfile: thiếu NODE_PATH=/usr/local/lib/node_modules — agent vẫn phải cài playwright ở từng run"
+fi
+if grep -qF 'playwright install --with-deps chromium' "$DOCKERFILE"; then
+  ok "Dockerfile: có 'playwright install --with-deps chromium' (browser + shared lib, không cần mạng lúc chạy)"
+else
+  bad "Dockerfile: thiếu 'playwright install --with-deps chromium' — image sẽ không có browser dùng được"
+fi
+
 command -v docker >/dev/null 2>&1 || {
   echo "IMAGE-CONTRACT: FAIL (không có docker trên máy này — job phải chạy trên runner có Docker)" >&2
   exit 1

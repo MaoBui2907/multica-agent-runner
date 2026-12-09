@@ -138,6 +138,25 @@ jobs:
           docker pull "$BASE"
           bash runners/pi/tests/media_toolchain_test.sh "$BASE" --expect-missing
 
+      # HYP-426: AC1 trên image thật — một run SẠCH (uid 1000, `--network none`)
+      # phải launch được Chromium headless và chụp screenshot mà không cài gì.
+      # Không mạng là điều kiện bắt buộc: nếu image thiếu browser, Playwright sẽ
+      # thử tải ở lần launch đầu và phép thử không thể xanh nhờ egress.
+      - name: Playwright toolchain — chromium headless launch, offline (uid 1000)
+        shell: bash
+        run: bash runners/pi/tests/playwright_toolchain_test.sh pi-runner:contract
+
+      # Negative control: base image không có Playwright, nên mọi phép thử phụ
+      # thuộc Playwright ở trên phải FAIL ở đó. Step này xanh ⇒ assertion không
+      # xanh-giả (và mutation "bỏ block Playwright trong Dockerfile" làm step
+      # trên đỏ).
+      - name: Playwright control — must fail on the bare base image
+        shell: bash
+        run: |
+          BASE=$(sed -n 's/^FROM \([^ ]*\).*/\1/p' runners/pi/Dockerfile | head -n 1)
+          docker pull "$BASE"
+          bash runners/pi/tests/playwright_toolchain_test.sh "$BASE" --expect-missing
+
       # HYP-332 trên image thật, uid 1000: build/test/fmt/clippy một project Rust,
       # backtrace + `gdb -batch -ex run -ex bt` có frame `src/main.rs:`, và
       # cargo/rustc đi qua heavy-work gate mà nested call (cargo→rustc,
@@ -237,6 +256,17 @@ jobs:
             "du -sh /usr/local/lib/rust /usr/local/lib/rust/lib /usr/local/lib/rust/bin; \
              du -sh /usr/local/lib/rust/lib/rustlib/*/lib 2>/dev/null | tail -2; \
              dpkg-query -W -f='\${Installed-Size} \${Package}\n' gdb | sort -k2"
+
+      # HYP-426: chi phí thật của Playwright + Chromium (đo, không đoán — cùng
+      # nguyên tắc với ffmpeg/Rust ở trên). In ra để theo dõi; chưa có ngưỡng
+      # budget riêng cho đường dẫn này.
+      - name: Measure Playwright footprint
+        shell: bash
+        run: |
+          docker run --rm --entrypoint sh pi-runner:contract -c \
+            "playwright --version; du -sh /usr/local/lib/pi-runner/playwright-browsers; \
+             du -sh /usr/local/lib/node_modules; \
+             du -sh /usr/local/lib/pi-runner/playwright-browsers/* 2>/dev/null"
 
       # HYP-335 việc 1: GATE, không chỉ in. `du -sm` = MiB, đo TRONG image,
       # chỉ đường dẫn /usr/local/lib/rust. Toàn image (số ở step trên) vẫn được
