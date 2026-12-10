@@ -361,6 +361,7 @@ kubectl -n multica rollout restart statefulset/multica-agent
 | `CONTEXT_MODE_EXCLUDE_COMMANDS` | `multica\|git diff\|git show` |
 | `CONTEXT_MODE_DATA_DIR` | `/home/agent/.context-mode` (dir `0700`, DB `0600`) |
 | `CONTEXT_MODE_TTL_HOURS` / `CONTEXT_MODE_MAX_DB_MB` / `CONTEXT_MODE_MAX_FETCH_BYTES` | `24` / `256` / `1048576` |
+| `CONTEXT_MODE_SELFTEST` | unset — `=1` only to prove `node:sqlite` + FTS5 in this runtime (AC8 diagnostic) |
 
 ```bash
 bash runners/pi/tests/context_mode_extension_test.sh                    # offline behaviour + mutation checks

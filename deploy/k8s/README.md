@@ -720,6 +720,7 @@ per-agent switch by design; a pod-wide default is what was approved.
 | `CONTEXT_MODE_TTL_HOURS` | `24` | entries older than this are pruned |
 | `CONTEXT_MODE_MAX_DB_MB` | `256` | size cap; oldest entries are pruned first |
 | `CONTEXT_MODE_MAX_FETCH_BYTES` | `1048576` | cap on one `ctx_fetch` response |
+| `CONTEXT_MODE_SELFTEST` | unset (off) | `=1` proves `node:sqlite` + FTS5 work in **this** runtime and logs `context_mode selftest = ok` (AC8). Diagnostic only — leave it unset in production |
 
 **Verify on a running pod** (read-only, no output content in the log):
 
