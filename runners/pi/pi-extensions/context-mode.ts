@@ -141,7 +141,11 @@ export default function contextMode(pi: ExtensionAPI): void {
 
 		let excludeRegex: RegExp;
 		try {
-			excludeRegex = new RegExp(excludeSource);
+			// Case-insensitive ON PURPOSE: the real invocation in `AGENTS.md` is
+			// `"$MULTICA_CLI_PATH" …`, which a case-sensitive `multica` would miss —
+			// and missing it means externalizing exactly the output the review gate
+			// needs byte-exact (AC3).
+			excludeRegex = new RegExp(excludeSource, "i");
 		} catch (error) {
 			// A broken exclude regex could silently externalize `multica …` output,
 			// which the review gate needs byte-exact. Fail closed: disable.
@@ -406,7 +410,10 @@ export default function contextMode(pi: ExtensionAPI): void {
 						};
 					}
 					const lineCount = Number(row.line_count);
-					const stored = row.raw as Buffer;
+					// node:sqlite hands a BLOB back as a Uint8Array, and
+					// `Uint8Array#toString()` is NOT a UTF-8 decode — it would join the
+					// byte values with commas. Always go through Buffer.
+					const stored = Buffer.from(row.raw as Uint8Array);
 					if (sha256Hex(stored) !== String(row.sha256)) {
 						return { content: [{ type: "text", text: `LỖI: bản raw của '${handle}' không còn khớp sha256 — từ chối trả dữ liệu.` }], isError: true };
 					}
