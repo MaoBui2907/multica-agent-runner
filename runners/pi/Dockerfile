@@ -196,6 +196,54 @@ RUN set -eux; \
     chmod 0644 /etc/profile.d/zz-pi-runner-rust.sh; \
     bash -lc 'command -v rustfmt' | grep -qx "$PREFIX/bin/rustfmt"
 
+# ── Playwright + Chromium headless (HYP-426) ───────────────
+# Lý do tồn tại: agent phải `npm i playwright` + `playwright install` ở TỪNG run
+# (HYP-360/363/369/391) — vừa tốn thời gian vừa là nguồn treo run. Browser nằm sẵn
+# trong image ⇒ một run sạch dùng được ngay, không mạng.
+#
+# Phạm vi: CHỈ Chromium (đã chốt). Firefox/WebKit KHÔNG cài — thêm sau nếu có
+# nhu cầu thật, đừng thêm "cho đủ bộ".
+#
+# Vì sao browser nằm NGOÀI $HOME: /home/agent/.pi là subPath của PVC trong
+# production nên mọi thứ bake ở đó bị volume che mất; /home/agent/.cache cũng
+# không bền. PLAYWRIGHT_BROWSERS_PATH trỏ vào /usr/local/lib/pi-runner (root-owned,
+# uid 1000 chỉ đọc/chạy ⇒ agent không tự ý tải browser khác đè lên pin).
+#
+# NODE_PATH=/usr/local/lib/node_modules: để `require('playwright')` chạy được từ
+# BẤT KỲ thư mục workspace nào mà không cần `npm install` — đó chính là toàn bộ
+# điểm của issue. Nó chỉ được tra SAU node_modules cục bộ nên không che gói của
+# project, và thư mục này chỉ chứa playwright + dependency của nó.
+ARG PLAYWRIGHT_VERSION=1.65.2
+ENV PLAYWRIGHT_BROWSERS_PATH=/usr/local/lib/pi-runner/playwright-browsers
+ENV NODE_PATH=/usr/local/lib/node_modules
+RUN set -eux; \
+    # Gọi đường dẫn THẬT của npm: block gate-bin được tạo ở cuối file, nhưng dùng
+    # đường dẫn tuyệt đối thì thứ tự layer không bao giờ làm build đi qua gate.
+    # PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 để npm KHÔNG tự tải browser vào cache của
+    # root; browser được tải tường minh ở lệnh dưới vào PLAYWRIGHT_BROWSERS_PATH.
+    PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 /usr/local/bin/npm install -g \
+      --no-fund --no-audit --cache /tmp/npm-cache "playwright@${PLAYWRIGHT_VERSION}"; \
+    rm -rf /tmp/npm-cache /root/.npm; \
+    test "$(command -v playwright)" = /usr/local/bin/playwright; \
+    playwright --version | grep -F "Version ${PLAYWRIGHT_VERSION}"; \
+    # --with-deps: apt cài đủ shared lib + font mà Chromium headless cần. Chạy
+    # root ở đây nên hợp lệ; không dùng `install-deps` rời rạc để khỏi lệch phiên bản.
+    playwright install --with-deps chromium; \
+    rm -rf /var/lib/apt/lists/*; \
+    test -d "$PLAYWRIGHT_BROWSERS_PATH"; \
+    ls -1 "$PLAYWRIGHT_BROWSERS_PATH"; \
+    # Build-time assertion bằng chính đường agent sẽ dùng (node + NODE_PATH):
+    # executablePath() phải trỏ tới file CÓ THẬT và chạy được bằng uid 1000.
+    node -e 'const {chromium}=require("playwright");process.stdout.write(chromium.executablePath())' > /tmp/chromium-path; \
+    test -x "$(cat /tmp/chromium-path)"; \
+    rm -f /tmp/chromium-path; \
+    # uid 1000 phải đọc/traverse được cả browser lẫn node_modules (cài bằng root).
+    chmod -R a+rX "$PLAYWRIGHT_BROWSERS_PATH" /usr/local/lib/node_modules; \
+    # Không được để lại browser cache ngầm trong HOME của agent: nếu có, nghĩa là
+    # PLAYWRIGHT_BROWSERS_PATH không được tôn trọng và runtime sẽ tải lại ở run đầu.
+    test ! -e /home/agent/.cache/ms-playwright; \
+    du -sh "$PLAYWRIGHT_BROWSERS_PATH" /usr/local/lib/node_modules
+
 # ── TTS: python stack cho 2 engine (HYP-167 VI, HYP-187 EN) ──
 # Một engine cho mỗi ngôn ngữ, không fallback; engine + model dir nằm trong
 # engines.conf (xem tts/tts). VI = VieNeu-TTS v3 Nano (Apache-2.0; ONNX/CPU,
