@@ -66,6 +66,20 @@ jobs:
         shell: bash
         run: bash runners/pi/tests/bash_timeout_extension_test.sh
 
+      # HYP-439: extension context-mode (externalize output tool lớn vào SQLite
+      # FTS5, default ON, toggle ở tầng pod). Cùng kiểu với 2 extension trên:
+      # offline, fake `pi`, stub `typebox` qua module resolver ⇒ không `npm
+      # install`, không mạng, không cần binary `pi`. Lớp "load bằng pi thật" tự
+      # SKIP khi máy không có `pi`; bằng chứng trong image là job `image-contract`
+      # (`context_mode_image_test.sh`).
+      #
+      # Đây là step DUY NHẤT đỏ được khi ai đó gỡ cơ chế: mutation check cho
+      # AC1/AC2/AC3 (xem đầu file test) làm test này đỏ, trong khi
+      # `entrypoint_test.sh` / `image_contract_test.sh` chỉ kiểm việc copy file.
+      - name: Context mode — offline behaviour (default ON, exclude, fail-soft, byte-identical fetch)
+        shell: bash
+        run: bash runners/pi/tests/context_mode_extension_test.sh
+
       # HYP-207: guard `MULTICA_` trong template Infisical là thứ duy nhất ngăn
       # key từ Infisical phá task token của mọi run. Mất guard ⇒ fail ở đây ⇒
       # `build` (needs: entrypoint-contract) không publish image.
@@ -122,6 +136,13 @@ jobs:
       - name: Env file contract on the real image
         shell: bash
         run: bash runners/pi/tests/image_contract_test.sh pi-runner:contract
+
+      # HYP-439 AC8: node:sqlite + FTS5 với node CỦA IMAGE, extension load được
+      # trong binary `pi` thật của image, DB 0600, và tắt bằng env ⇒ không DB.
+      # Không có bước này thì "chạy được trong image" chỉ là suy đoán từ máy agent.
+      - name: Context mode on the real image — node:sqlite + FTS5 trong binary pi (uid 1000)
+        shell: bash
+        run: bash runners/pi/tests/context_mode_image_test.sh pi-runner:contract
 
       - name: Media toolchain — ffmpeg gated, ffprobe not (uid 1000)
         shell: bash

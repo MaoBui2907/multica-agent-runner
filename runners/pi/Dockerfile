@@ -444,7 +444,7 @@ RUN set -eux; \
     env HOME=/tmp/gate-build-test /usr/local/lib/pi-runner/test-build-gate.sh; \
     rm -rf /tmp/gate-build-test; \
     test ! -e /home/agent/.pi-runner; \
-    # ── pi extensions: classifier engine + bash timeout guard (HYP-389, HYP-392) ──
+    # ── pi extensions: classifier engine + bash timeout guard + context-mode (HYP-389, HYP-392, HYP-439) ──
     # The tests above do not need the extensions to load; these assertions do: each
     # extension must exist outside $HOME (readable by uid 1000 at runtime), and
     # nothing may be baked into $HOME/.pi — that path is a subPath of the PVC in
@@ -456,7 +456,7 @@ RUN set -eux; \
     # plus the mode of the file. Assert those numbers, which is exactly what
     # broke: a 0644 *directory* was unreadable for uid 1000 while every root-run
     # check passed.
-    # Both extensions are asserted one by one, not just "some .ts file exists":
+    # Every extension is asserted one by one, not just "some .ts file exists":
     # a missing bash-timeout-guard.ts is a silent regression to hung runs (HYP-390),
     # and it must break the build, not the cluster.
     ENGINE_DIR=/usr/local/lib/pi-runner/pi-extensions; \
@@ -466,13 +466,20 @@ RUN set -eux; \
     test "$(stat -c '%a' "$ENGINE_DIR/router-classifier.ts")" = 644; \
     test -f "$ENGINE_DIR/bash-timeout-guard.ts"; \
     test "$(stat -c '%a' "$ENGINE_DIR/bash-timeout-guard.ts")" = 644; \
+    test -f "$ENGINE_DIR/context-mode.ts"; \
+    test "$(stat -c '%a' "$ENGINE_DIR/context-mode.ts")" = 644; \
+    # HYP-439 AC8: context-mode chạy in-process trên `node:sqlite` + FTS5. Đây là
+    # primitive duy nhất có thể hỏng theo phiên bản node của base image (tag
+    # `node:22-bookworm-slim` là tag động), nên assert ngay lúc build: image không
+    # có FTS5 thì đỏ ở CI chứ không đỏ giữa một run của agent.
+    node -e 'const {DatabaseSync}=require("node:sqlite");const db=new DatabaseSync(":memory:");db.exec("CREATE VIRTUAL TABLE t USING fts5(body)");db.prepare("INSERT INTO t(body) VALUES (?)").run("hello world");const r=db.prepare("SELECT count(*) c FROM t WHERE t MATCH ?").get("hello");if(Number(r.c)!==1){console.error("fts5 rows="+r.c);process.exit(1)}console.log("node:sqlite + fts5 OK")'; \
     # Belt and braces: the same lookup the entrypoint does, executed as uid 1000
     # (the real runtime identity). `setpriv` ships in util-linux; if a future base
     # image drops it the mode assertions above still stand, so say so instead of
     # failing the build for a missing helper.
     if command -v setpriv >/dev/null 2>&1; then \
       setpriv --reuid=1000 --regid=1000 --clear-groups \
-        sh -c "test -n \"\$(find '$ENGINE_DIR' -maxdepth 1 -name '*.ts' -print -quit)\" && test -r '$ENGINE_DIR/router-classifier.ts' && test -r '$ENGINE_DIR/bash-timeout-guard.ts'"; \
+        sh -c "test -n \"\$(find '$ENGINE_DIR' -maxdepth 1 -name '*.ts' -print -quit)\" && test -r '$ENGINE_DIR/router-classifier.ts' && test -r '$ENGINE_DIR/bash-timeout-guard.ts' && test -r '$ENGINE_DIR/context-mode.ts'"; \
     else \
       echo 'note: setpriv không có — chỉ kiểm mode bit cho đường dẫn engine'; \
     fi; \

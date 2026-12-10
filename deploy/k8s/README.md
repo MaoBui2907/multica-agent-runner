@@ -376,9 +376,9 @@ Behaviour and limits:
   somewhere else; the entrypoint and the manifest must agree (a static test
   asserts the default does).
 
-### 3e-1. Extensions in the image — two files, and what each one does
+### 3e-1. Extensions in the image — three files, and what each one does
 
-`runners/pi/pi-extensions/` holds **two** independent extensions. The Dockerfile
+`runners/pi/pi-extensions/` holds **three** independent extensions. The Dockerfile
 copies the whole directory to `/usr/local/lib/pi-runner/pi-extensions/`, and
 `entrypoint.sh` (block `0d`) copies it again to
 `$HOME/.pi/agent/extensions/` — the only place Pi scans
@@ -389,12 +389,13 @@ nothing is declared in `settings.json`).
 | --- | --- | --- | --- |
 | `router-classifier.ts` | registers the System One **classifier** provider (jev, clef-flash) so `codemode` scripts can classify instead of chat | ConfigMap key `classifiers.json` — **no rebuild** to add/remove/repricing a model | §3e-1a below |
 | `bash-timeout-guard.ts` | puts a **1200 s ceiling** on the bash tool so a hung command returns a tool result instead of hanging the run until the platform watchdog (~121 min) | nothing — the value is compiled into the file, changing it is a rebuild | §3e-1b below |
+| `context-mode.ts` | **externalizes** large `bash`/`grep` output into a local SQLite FTS5 store and hands the agent a summary + a handle instead of the whole payload (HYP-439) | pod env only (`CONTEXT_MODE_*`, §3c) — **default ON** | §3e-1c below |
 
-Both are code, so both travel with the image; neither may live in `$HOME` in the
-image because `/home/agent/.pi` is a subPath of the PVC and would shadow it. Pi
-loads each file on its own: shipping one without the other changes nothing (they
-share no import and no config), and a file that fails to load only takes itself
-out — see the `pi_extension = …` line in §3e-1a for how to spot that.
+All three are code, so all three travel with the image; none may live in `$HOME`
+in the image because `/home/agent/.pi` is a subPath of the PVC and would shadow
+it. Pi loads each file on its own: shipping one without the others changes
+nothing (they share no import and no config), and a file that fails to load only
+takes itself out — see the `pi_extension = …` line in §3e-1a for how to spot that.
 
 #### 3e-1a. Classifier models (`classifiers.json`) — HYP-389
 
@@ -413,7 +414,7 @@ Adding, removing or repricing a model is therefore a ConfigMap edit plus a
 `$HOME` in the image: `/home/agent/.pi` is a subPath of the PVC, so an image file
 placed there would be shadowed by the volume.
 
-The directory holding **both** extensions must stay **traversable** (`0755`):
+The directory holding **all three** extensions must stay **traversable** (`0755`):
 `COPY --chmod=<X> <dir>/ <dst>/` applies `<X>` to the directory itself too, and a
 `0644` directory loses the search bit, so the entrypoint's `[ -f … ]` check fails
 for every file and **both** engines are silently never installed. `image_contract_test.sh`
@@ -483,13 +484,13 @@ kubectl -n multica rollout restart statefulset/multica-agent   # kills running t
 **Verify** (log lines, no secrets in them):
 
 ```
-[entrypoint] pi_extensions   = /usr/local/lib/pi-runner/pi-extensions (2 file(s) → /home/agent/.pi/agent/extensions)
-[entrypoint] pi_extension    = router-classifier.ts bash-timeout-guard.ts
+[entrypoint] pi_extensions   = /usr/local/lib/pi-runner/pi-extensions (3 file(s) → /home/agent/.pi/agent/extensions)
+[entrypoint] pi_extension    = router-classifier.ts bash-timeout-guard.ts context-mode.ts
 [entrypoint] pi_models       = /run/pi-models (3 file(s) → /home/agent/.pi/agent)
 [router-classifier] registered provider "router-classifier" api="router-classifier-systemone" models=[openrouter/typesafe/jev-1.14] → https://router.maobui.com/v1/systemone
 ```
 
-The second line is the one that catches a half-installed image: the total `2
+The second line is the one that catches a half-installed image: the total `3
 file(s)` stays green if the same file was copied twice, so the entrypoint lists
 the actual names. A `WARN: không copy được … (extension <name> sẽ không được
 load)` names the file that did not make it.
@@ -599,11 +600,11 @@ outside this ceiling (see the risk list).
 
 ```bash
 kubectl -n multica exec -it multica-agent-0 -- bash -lc 'ls -1 $HOME/.pi/agent/extensions/'
-# must list BOTH router-classifier.ts and bash-timeout-guard.ts
+# must list ALL THREE: router-classifier.ts, bash-timeout-guard.ts, context-mode.ts
 
 kubectl -n multica logs multica-agent-0 | grep -E 'pi_extensions|pi_extension '
-# [entrypoint] pi_extensions   = /usr/local/lib/pi-runner/pi-extensions (2 file(s) → /home/agent/.pi/agent/extensions)
-# [entrypoint] pi_extension    = router-classifier.ts bash-timeout-guard.ts
+# [entrypoint] pi_extensions   = /usr/local/lib/pi-runner/pi-extensions (3 file(s) → /home/agent/.pi/agent/extensions)
+# [entrypoint] pi_extension    = router-classifier.ts bash-timeout-guard.ts context-mode.ts
 ```
 
 If `ls` shows only one file, the image predates HYP-392 or the copy failed — the
@@ -678,6 +679,80 @@ không thấy extension … (gỡ file này ⇒ test phải đỏ)`), and the Do
    `details`** (no `exit_code`), while `timeout 124` inside the command produces
    `exit_code: 124`. Both mean “cut” and need the same response, but a dashboard
    or script that reads `exit_code` will see `undefined` for the guard's cuts.
+
+#### 3e-1c. Externalizing large tool output (`context-mode.ts`) — HYP-439
+
+**Why it exists.** A single `bash`/`grep` call can return hundreds of KB, and
+every byte of it lands in the model's **input** on the next turn — repeated again
+on each following turn of the same session. Instead of handing the agent the whole
+payload, the extension writes the raw output to a local SQLite **FTS5** store and
+returns a short summary plus a **handle**; the agent pulls back exactly the lines
+it needs with two tools.
+
+**Mechanism — `tool_result`, in-process, never a block.** No MCP server, no
+spawned process, no vendored `mksglu/context-mode` code: only the idea is reused.
+The extension hooks `tool_result` (there is deliberately **no** `tool_call`
+handler, so no tool call can ever be blocked) and:
+
+| Rule | Behaviour |
+| --- | --- |
+| Which tools | `bash` and `grep` **only**. `read` is never touched — a file the agent asked for must come back as the file |
+| Threshold | output **> `CONTEXT_MODE_MIN_BYTES`** (default `16384`); smaller output is returned untouched |
+| Excluded commands | the **command text** of `bash` matched against `CONTEXT_MODE_EXCLUDE_COMMANDS` (default `multica\|git diff\|git show`, case-insensitive) ⇒ result is left **byte-for-byte** as-is |
+| What the agent gets | line count, byte count, the first ~40 and last ~20 lines, the handle, and how to query it |
+| Retrieval tools | `ctx_search(handle, query)` → FTS5 snippet + line numbers; `ctx_fetch(handle, startLine, endLine)` → raw output, **byte-identical** (SHA-256 verified) |
+| Failure mode | fail-soft: any error (DB cannot open, write fails, FTS5 missing, bad regex) prints **one** WARN and disables the extension for the rest of the session. It never breaks a run and never retries |
+
+**Security.** No network, no telemetry. The store holds raw tool output, so it
+lives **outside the workdir** (`/home/agent/.context-mode` by default) with the
+directory at `0700` and the DB file at `0600`, pruned by TTL and a size cap.
+**Output content is never written to the log** — only sizes, counts and handles.
+
+**Env (pod level only — read once when the extension loads).** There is no
+per-agent switch by design; a pod-wide default is what was approved.
+
+| Env | Default | Meaning |
+| --- | --- | --- |
+| `CONTEXT_MODE_ENABLED` | **ON** | off only for `false` / `0` / `off` (case-insensitive) |
+| `CONTEXT_MODE_MIN_BYTES` | `16384` | externalize only above this size |
+| `CONTEXT_MODE_EXCLUDE_COMMANDS` | `multica\|git diff\|git show` | regex on the `bash` command text; matching output is never rewritten |
+| `CONTEXT_MODE_DATA_DIR` | `/home/agent/.context-mode` | store location, outside the workdir |
+| `CONTEXT_MODE_TTL_HOURS` | `24` | entries older than this are pruned |
+| `CONTEXT_MODE_MAX_DB_MB` | `256` | size cap; oldest entries are pruned first |
+| `CONTEXT_MODE_MAX_FETCH_BYTES` | `1048576` | cap on one `ctx_fetch` response |
+
+**Verify on a running pod** (read-only, no output content in the log):
+
+```bash
+kubectl -n multica logs multica-agent-0 | grep -F 'context_mode'
+# [context-mode] context_mode = enabled min_bytes=16384 exclude=multica|git diff|git show data_dir=/home/agent/.context-mode ...
+# [context-mode] context_mode stats = externalized=3 bytes_in=… bytes_out=…
+```
+
+One line at load, one line at session end. `context_mode = disabled
+(CONTEXT_MODE_ENABLED=false)` means nothing is registered at all: no handler, no
+`ctx_*` tools, and **no DB file is created**.
+
+**Emergency off** — the whole feature is one env var plus a restart:
+
+```bash
+# add to /run/secrets/env/runner.env (§3c), or to the `env:` block of the manifest
+CONTEXT_MODE_ENABLED=false
+kubectl -n multica rollout restart statefulset/multica-agent   # kills running tasks
+```
+
+Removing the file from the image is deliberately **not** the off switch: like
+`bash-timeout-guard.ts`, a copy already made into the PVC keeps being loaded by
+Pi (block `0d` copies, never deletes), so a rollback needs the `exec rm` step
+described in §3e-1b as well as a new image.
+
+**Tests.** Offline behaviour: `bash runners/pi/tests/context_mode_extension_test.sh`
+(fake `pi`, stubbed `typebox`, no network) — it also carries the mutation checks
+for the default-ON switch, the threshold and the exclusion list, so it goes red
+on code that loses any of them. On the built image (CI job `image-contract`):
+`bash runners/pi/tests/context_mode_image_test.sh pi-runner:contract` proves
+`node:sqlite` + FTS5 with the **image's** node and that the real `pi` binary
+loads the extension as uid 1000.
 
 ## 3f. Playwright + headless browser (HYP-426)
 
