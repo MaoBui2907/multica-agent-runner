@@ -334,3 +334,46 @@ on every build host.
 - One voice at a time, no SSML, no per-word timings, preset voices only.
 - CPU only; peak RSS ~570 MB per call for `vi` and ~600 MB for `en`, so both stay
   under the runner's memory brake.
+
+## Context mode: large tool output → SQLite FTS5 (HYP-439)
+
+`runners/pi/pi-extensions/context-mode.ts` is baked into the image and copied by
+`entrypoint.sh` block `0d`, like the other two extensions. It is **ON by default**
+and writes `bash`/`grep` output larger than `CONTEXT_MODE_MIN_BYTES` (default
+`16384`) to a local SQLite **FTS5** store outside the workdir, returning a summary
+plus a handle instead of the whole payload; `ctx_search` and `ctx_fetch` read it
+back (`ctx_fetch` is byte-identical). `read` results, and output of commands
+matching `CONTEXT_MODE_EXCLUDE_COMMANDS` (default `multica|git diff|git show`),
+are never rewritten, and no tool call is ever blocked.
+
+`CONTEXT_MODE_MAX_DB_MB` is a **hard cap, re-checked after every write**: oldest
+entries are evicted (never the one just written) until the file is under the cap,
+and an output bigger than the whole cap is not stored at all (the tool result is
+returned untouched, one WARN). Only the first **20,000 non-empty lines** of an
+entry are indexed for `ctx_search` (`MAX_INDEX_LINES`); `ctx_fetch` always
+returns the full raw output.
+
+**Emergency off** (pod level only — there is no per-agent switch):
+
+```bash
+# /run/secrets/env/runner.env, or the `env:` block of the manifest
+CONTEXT_MODE_ENABLED=false
+kubectl -n multica rollout restart statefulset/multica-agent
+```
+
+| Env | Default |
+| --- | --- |
+| `CONTEXT_MODE_ENABLED` | ON (off only for `false` / `0` / `off`) |
+| `CONTEXT_MODE_MIN_BYTES` | `16384` |
+| `CONTEXT_MODE_EXCLUDE_COMMANDS` | `multica\|git diff\|git show` |
+| `CONTEXT_MODE_DATA_DIR` | `/home/agent/.context-mode` (dir `0700`, DB `0600`) |
+| `CONTEXT_MODE_TTL_HOURS` / `CONTEXT_MODE_MAX_DB_MB` / `CONTEXT_MODE_MAX_FETCH_BYTES` | `24` / `256` / `1048576` |
+| `CONTEXT_MODE_SELFTEST` | unset — `=1` only to prove `node:sqlite` + FTS5 in this runtime (AC8 diagnostic) |
+
+```bash
+bash runners/pi/tests/context_mode_extension_test.sh                    # offline behaviour + mutation checks
+bash runners/pi/tests/context_mode_image_test.sh pi-runner:local         # node:sqlite + FTS5 inside the real image
+```
+
+Operational notes (log lines, rollback caveat, risks): §3e-1c of
+[`deploy/k8s/README.md`](deploy/k8s/README.md).

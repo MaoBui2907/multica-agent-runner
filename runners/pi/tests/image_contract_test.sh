@@ -54,9 +54,10 @@ if grep -qE '^COPY --chmod=0755 pi-extensions/[[:space:]]' "$DOCKERFILE"; then
 else
   bad "Dockerfile: COPY pi-extensions/ không dùng --chmod=0755 — mode 0644 cho THƯ MỤC làm uid 1000 không đọc được engine"
 fi
-# HYP-392: khối assert của image phải đòi CẢ HAI extension. Một file thiếu =
-# quay lại 6 run treo tới watchdog mà build vẫn xanh — đúng loại xanh-giả cần chặn.
-for engine in router-classifier.ts bash-timeout-guard.ts; do
+# HYP-392/HYP-439: khối assert của image phải đòi CẢ BA extension. Một file thiếu =
+# quay lại 6 run treo tới watchdog (bash-timeout-guard) hoặc mất cơ chế tiết kiệm
+# token (context-mode) mà build vẫn xanh — đúng loại xanh-giả cần chặn.
+for engine in router-classifier.ts bash-timeout-guard.ts context-mode.ts; do
   if grep -qF "ENGINE_DIR/$engine\")\" = 644" "$DOCKERFILE"; then
     ok "Dockerfile: assert mode 644 cho $engine (từng file, không phải 'có .ts nào đó')"
   else
@@ -342,13 +343,13 @@ run_image "$CASE_DIR" - \
   --mount "type=bind,src=$CASE_DIR/models,dst=/run/pi-models,readonly" \
   || rc=$?
 assert_exit0 "$rc" "case5 có classifier config: exit 0"
-if grep -qF "pi_extensions   = /usr/local/lib/pi-runner/pi-extensions (2 file(s)" "$CASE_DIR/out/stdout.log"; then
-  ok "case5 entrypoint copy 2 file extension vào \$HOME/.pi/agent/extensions"
+if grep -qF "pi_extensions   = /usr/local/lib/pi-runner/pi-extensions (3 file(s)" "$CASE_DIR/out/stdout.log"; then
+  ok "case5 entrypoint copy 3 file extension vào \$HOME/.pi/agent/extensions"
 else
-  bad "case5 log pi_extensions sai ('$(grep -F 'pi_extensions' "$CASE_DIR/out/stdout.log" | tr '\n' ' ')') — phải là 2 file (classifier + trần bash)"
+  bad "case5 log pi_extensions sai ('$(grep -F 'pi_extensions' "$CASE_DIR/out/stdout.log" | tr '\n' ' ')') — phải là 3 file (classifier + trần bash + context-mode)"
 fi
-# Từng file một: log tổng "2 file(s)" vẫn xanh nếu hai lần copy là cùng một file.
-for engine in router-classifier.ts bash-timeout-guard.ts; do
+# Từng file một: log tổng "3 file(s)" vẫn xanh nếu hai lần copy là cùng một file.
+for engine in router-classifier.ts bash-timeout-guard.ts context-mode.ts; do
   if grep -qF -- "$engine" <<<"$(grep -F 'pi_extension    =' "$CASE_DIR/out/stdout.log")"; then
     ok "case5 log liệt kê tên file đã cài: $engine"
   else
@@ -409,8 +410,8 @@ if grep -qF 'WARN: pi_models' "$CASE_DIR/out/stdout.log"; then
 else
   bad "case6 không ConfigMap: thiếu WARN pi_models"
 fi
-if grep -qF "pi_extensions   = /usr/local/lib/pi-runner/pi-extensions (2 file(s)" "$CASE_DIR/out/stdout.log"; then
-  ok "case6 không ConfigMap: engine VẪN được cài (2 file) — hai nửa độc lập"
+if grep -qF "pi_extensions   = /usr/local/lib/pi-runner/pi-extensions (3 file(s)" "$CASE_DIR/out/stdout.log"; then
+  ok "case6 không ConfigMap: engine VẪN được cài (3 file) — hai nửa độc lập"
 else
   bad "case6 không ConfigMap: engine không được cài ('$(grep -F 'pi_extensions' "$CASE_DIR/out/stdout.log" | tr '\n' ' ')')"
 fi
@@ -435,6 +436,18 @@ if cmp -s "$REPO_ROOT/runners/pi/pi-extensions/bash-timeout-guard.ts" \
   ok "case6 bash-timeout-guard.ts copy nguyên byte (khớp runners/pi/pi-extensions/bash-timeout-guard.ts)"
 else
   bad "case6 bash-timeout-guard.ts trong \$HOME khác bản trong repo (copy hỏng/rỗng)"
+fi
+# HYP-439: context-mode phải tới $HOME như mọi extension khác (cùng cơ chế copy).
+if [ -f "$CASE_DIR/home/.pi/agent/extensions/context-mode.ts" ]; then
+  ok "case6 context-mode.ts cũng nằm trong \$HOME/.pi/agent/extensions"
+else
+  bad "case6 context-mode.ts KHÔNG có trong \$HOME/.pi/agent/extensions — externalize output không hoạt động"
+fi
+if cmp -s "$REPO_ROOT/runners/pi/pi-extensions/context-mode.ts" \
+          "$CASE_DIR/home/.pi/agent/extensions/context-mode.ts"; then
+  ok "case6 context-mode.ts copy nguyên byte (khớp runners/pi/pi-extensions/context-mode.ts)"
+else
+  bad "case6 context-mode.ts trong \$HOME khác bản trong repo (copy hỏng/rỗng)"
 fi
 # Nội dung phải là engine thật, không phải file rỗng: chứng minh copy nguyên vẹn
 # và nó khớp đúng file trong repo (một chiều, không phải "có file là xong").
