@@ -346,6 +346,13 @@ back (`ctx_fetch` is byte-identical). `read` results, and output of commands
 matching `CONTEXT_MODE_EXCLUDE_COMMANDS` (default `multica|git diff|git show`),
 are never rewritten, and no tool call is ever blocked.
 
+`CONTEXT_MODE_MAX_DB_MB` is a **hard cap, re-checked after every write**: oldest
+entries are evicted (never the one just written) until the file is under the cap,
+and an output bigger than the whole cap is not stored at all (the tool result is
+returned untouched, one WARN). Only the first **20,000 non-empty lines** of an
+entry are indexed for `ctx_search` (`MAX_INDEX_LINES`); `ctx_fetch` always
+returns the full raw output.
+
 **Emergency off** (pod level only — there is no per-agent switch):
 
 ```bash

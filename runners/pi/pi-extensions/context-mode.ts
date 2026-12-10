@@ -42,7 +42,11 @@ const DEFAULT_EXCLUDE_COMMANDS = "multica|git diff|git show";
 const DEFAULT_DATA_DIR = "/home/agent/.context-mode";
 /** Proposed by the Engineer (HYP-439 §2): rows older than this are pruned. */
 const DEFAULT_TTL_HOURS = 24;
-/** Proposed by the Engineer (HYP-439 §2): hard cap on the DB file. */
+/**
+ * Proposed by the Engineer (HYP-439 §2): hard cap on the DB file. Enforced
+ * after EVERY insert (D1/HYP-439): an entry that alone exceeds the cap is not
+ * stored at all, so the file can never grow past it.
+ */
 const DEFAULT_MAX_DB_MB = 256;
 /** Proposed by the Engineer: a single fetch may not re-flood the context. */
 const DEFAULT_MAX_FETCH_BYTES = 1048576;
@@ -162,11 +166,28 @@ export default function contextMode(pi: ExtensionAPI): void {
 				`ttl_hours=${ttlHours} max_db_mb=${maxDbMb} max_fetch_bytes=${maxFetchBytes}`,
 		);
 
-		const stats = { externalized: 0, bytesIn: 0, bytesOut: 0 };
+		const stats = { externalized: 0, bytesIn: 0, bytesOut: 0, skipped: 0 };
 		let db: SqliteDb | null = null;
 		let dbPath = "";
 		let disabled = false;
 		let warned = false;
+		let capWarned = false;
+
+		/**
+		 * One entry that cannot fit under `CONTEXT_MODE_MAX_DB_MB` is NOT stored:
+		 * the tool result is handed back untouched (no handle is invented for data
+		 * that is not there) and the reason is logged once per session.
+		 */
+		const noteCapSkip = (byteLen: number): void => {
+			stats.skipped += 1;
+			if (!capWarned) {
+				capWarned = true;
+				console.error(
+					`${LOG_PREFIX} WARN: output ${byteLen} byte không vừa dưới CONTEXT_MODE_MAX_DB_MB=${maxDbMb} — ` +
+						"không externalize, giữ nguyên kết quả tool",
+				);
+			}
+		};
 
 		/** One WARN line per session, then stay off. Never throws, never retries. */
 		const failSoft = (reason: unknown): void => {
@@ -211,8 +232,19 @@ export default function contextMode(pi: ExtensionAPI): void {
 			return handle;
 		};
 
-		/** TTL + size cap. Runs once per session, at first use. */
-		const prune = (handle: SqliteDb, path: string): void => {
+		/**
+		 * TTL + size cap. Called at first open AND after every insert — a cap that
+		 * is only checked once, before the first write, is not a cap at all
+		 * (D1/HYP-439: the store grew monotonically for the rest of the session).
+		 *
+		 * `keep` is the handle that was just written: it is never chosen as an
+		 * eviction victim by ordering (rows written in the same millisecond made
+		 * `ORDER BY created_at` evict the newest entry), and it is removed only as
+		 * the last resort, when it alone still exceeds the cap. Returns `false`
+		 * when `keep` had to go, so the caller can leave the tool result alone
+		 * instead of handing out a handle that no longer resolves.
+		 */
+		const prune = (handle: SqliteDb, path: string, keep?: string): boolean => {
 			const cutoff = Date.now() - ttlHours * 3600_000;
 			handle.exec("BEGIN");
 			handle.prepare("DELETE FROM lines_fts WHERE handle IN (SELECT handle FROM blobs WHERE created_at < ?)").run(cutoff);
@@ -221,10 +253,13 @@ export default function contextMode(pi: ExtensionAPI): void {
 
 			const capBytes = maxDbMb * 1024 * 1024;
 			let size = statSync(path).size;
-			if (size <= capBytes) return;
-			const oldest = handle.prepare("SELECT handle FROM blobs ORDER BY created_at ASC LIMIT 200");
-			for (let round = 0; round < 5 && size > capBytes; round++) {
-				const rows = oldest.all() as Array<{ handle?: unknown }>;
+			if (size <= capBytes) return true;
+
+			const oldest = keep
+				? handle.prepare("SELECT handle FROM blobs WHERE handle != ? ORDER BY created_at ASC, rowid ASC LIMIT 200")
+				: handle.prepare("SELECT handle FROM blobs ORDER BY created_at ASC, rowid ASC LIMIT 200");
+			for (let round = 0; round < 50 && size > capBytes; round++) {
+				const rows = (keep ? oldest.all(keep) : oldest.all()) as Array<{ handle?: unknown }>;
 				if (rows.length === 0) break;
 				handle.exec("BEGIN");
 				for (const row of rows) {
@@ -237,6 +272,18 @@ export default function contextMode(pi: ExtensionAPI): void {
 				handle.exec("VACUUM");
 				size = statSync(path).size;
 			}
+			if (size <= capBytes) return true;
+			if (!keep) return true;
+
+			// Nothing but `keep` is left and the file is still over the cap: keeping
+			// it would break the cap, so it goes too and the caller must not
+			// externalize this result.
+			handle.exec("BEGIN");
+			handle.prepare("DELETE FROM lines_fts WHERE handle = ?").run(keep);
+			handle.prepare("DELETE FROM blobs WHERE handle = ?").run(keep);
+			handle.exec("COMMIT");
+			handle.exec("VACUUM");
+			return false;
 		};
 
 		pi.on("tool_result", async (event: unknown) => {
@@ -268,6 +315,14 @@ export default function contextMode(pi: ExtensionAPI): void {
 				const id = `ctx-${Date.now().toString(36)}-${randomBytes(6).toString("hex")}`;
 				const digest = sha256Hex(raw);
 
+				// An entry bigger than the whole budget can never be stored without
+				// breaking the cap (D1/HYP-439) — skip it instead of writing first
+				// and apologising later.
+				if (raw.byteLength > maxDbMb * 1024 * 1024) {
+					noteCapSkip(raw.byteLength);
+					return;
+				}
+
 				handle.exec("BEGIN");
 				handle
 					.prepare("INSERT INTO blobs(handle, tool, created_at, byte_len, line_count, sha256, raw) VALUES (?,?,?,?,?,?,?)")
@@ -281,6 +336,13 @@ export default function contextMode(pi: ExtensionAPI): void {
 					indexed++;
 				}
 				handle.exec("COMMIT");
+
+				// Re-check the cap after EVERY write, keeping the entry just written:
+				// this is the step whose absence made the documented cap a lie.
+				if (!prune(handle, dbPath, id)) {
+					noteCapSkip(raw.byteLength);
+					return;
+				}
 
 				const head = lines.slice(0, HEAD_LINES);
 				const tail = lines.length > HEAD_LINES + TAIL_LINES ? lines.slice(lines.length - TAIL_LINES) : lines.slice(HEAD_LINES);
@@ -470,7 +532,7 @@ export default function contextMode(pi: ExtensionAPI): void {
 		pi.on("session_shutdown", () => {
 			try {
 				console.error(
-					`${LOG_PREFIX} context_mode stats = externalized=${stats.externalized} bytes_in=${stats.bytesIn} bytes_out=${stats.bytesOut}`,
+					`${LOG_PREFIX} context_mode stats = externalized=${stats.externalized} bytes_in=${stats.bytesIn} bytes_out=${stats.bytesOut} skipped=${stats.skipped}`,
 				);
 			} catch {
 				/* a logging failure must never take the session down */

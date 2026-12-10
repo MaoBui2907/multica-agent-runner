@@ -13,7 +13,10 @@
 #      AC5 không có handler `tool_call` nào (không gì bị block);
 #      AC6 data dir không ghi được ⇒ đúng 1 dòng WARN, không retry loop;
 #      AC7 ctx_search đúng dòng, ctx_fetch range sai ⇒ lỗi rõ, không crash;
-#      AC9 DB 0600 trong thư mục 0700, không log nội dung output.
+#      AC9 DB 0600 trong thư mục 0700, không log nội dung output;
+#      D1/D2 (QA HYP-439): size cap được kiểm sau MỖI insert (DB không bao giờ
+#      vượt `CONTEXT_MODE_MAX_DB_MB`), entry vừa ghi không bị evict oan, entry
+#      lớn hơn cả cap thì không được lưu, và TTL dọn được entry quá hạn.
 #  - It does NOT prove that the `tool_result` patch reaches the real transcript:
 #    that half is a documented guarantee of `docs/extensions.md` §tool_result
 #    ("Handlers can return partial patches … omitted fields keep their current
@@ -33,6 +36,13 @@
 #      sed 's/if (excludeRegex.test(command)) return; \/\/ byte-exact output (AC3)/;/' \
 #        runners/pi/pi-extensions/context-mode.ts > /tmp/cm-mutant-ac3.ts
 #      CONTEXT_MODE_EXTENSION=/tmp/cm-mutant-ac1.ts bash runners/pi/tests/context_mode_extension_test.sh
+#      # D1 (QA HYP-439): bỏ lần kiểm cap sau insert ⇒ DB mọc vô hạn trong session
+#      sed 's/if (!prune(handle, dbPath, id)) {/if (false) {/' \
+#        runners/pi/pi-extensions/context-mode.ts > /tmp/cm-mutant-cap.ts
+#      # D2: tắt dọn TTL
+#      sed 's/handle.prepare("DELETE FROM blobs WHERE created_at < ?").run(cutoff);//' \
+#        runners/pi/pi-extensions/context-mode.ts > /tmp/cm-mutant-ttl.ts
+#      CONTEXT_MODE_EXTENSION=/tmp/cm-mutant-cap.ts bash runners/pi/tests/context_mode_extension_test.sh
 #
 # Usage:
 #   bash runners/pi/tests/context_mode_extension_test.sh [--require-pi]
@@ -567,6 +577,130 @@ let storedHandle = "";
     ok("Exclude regex không hợp lệ ⇒ tắt hẳn + 1 dòng WARN (fail-closed)");
   } else {
     bad(`Exclude regex không hợp lệ: registrations=[${session.names.join(", ")}] log=${JSON.stringify(produced)}`);
+  }
+}
+
+// ── D1/D2 (QA HYP-439): size cap sau MỖI insert + TTL ─────────────────────
+{
+  const capMb = 2;
+  const capBytes = capMb * 1024 * 1024;
+  const dataDir = join(ROOT, "cap");
+  const session = loadSession({
+    CONTEXT_MODE_DATA_DIR: dataDir,
+    CONTEXT_MODE_MAX_DB_MB: String(capMb),
+    CONTEXT_MODE_MIN_BYTES: "1000",
+  });
+  const dbPath = join(dataDir, "context-mode.sqlite");
+  const handles = [];
+  const sizes = [];
+  for (let i = 0; i < 6; i++) {
+    const text = bigText(3000);
+    const event = { toolName: "bash", input: { command: `cap-run ${i}` }, content: [{ type: "text", text }] };
+    let error;
+    let patch;
+    try {
+      patch = await session.toolResult(event);
+    } catch (e) {
+      error = e;
+    }
+    if (error) bad(`D1: handler THROW ở lần ${i + 1} (${error})`);
+    const m = (patch?.content?.[0]?.text ?? "").match(/handle: (ctx-[a-z0-9-]+)/);
+    handles.push(m ? m[1] : null);
+    sizes.push(existsSync(dbPath) ? statSync(dbPath).size : 0);
+  }
+  const maxSize = Math.max(...sizes);
+  console.log(
+    `INFO  D1 kích thước DB sau từng insert (MiB, cap ${capMb}): ` +
+      sizes.map((s) => (s / 1048576).toFixed(2)).join(", "),
+  );
+  if (maxSize <= capBytes) {
+    ok(`D1: DB không bao giờ vượt cap (max ${(maxSize / 1048576).toFixed(2)} MiB ≤ ${capMb} MiB qua 6 insert)`);
+  } else {
+    bad(`D1: DB vượt cap (max ${(maxSize / 1048576).toFixed(2)} MiB > ${capMb} MiB) — cap chỉ được kiểm lúc mở DB`);
+  }
+  const newest = handles[handles.length - 1];
+  if (newest) {
+    const res = await callTool(session, "ctx_fetch", { handle: newest });
+    if (!res.error && res.result?.isError !== true && textOf(res.result).length > 0) {
+      ok("D1: entry vừa ghi KHÔNG bị evict cùng các entry cũ");
+    } else {
+      bad("D1: entry vừa ghi bị evict — chọn victim theo created_at thuần trên row cùng millisecond");
+    }
+  } else {
+    bad("D1: insert cuối không trả handle (entry vừa ghi bị mất)");
+  }
+  const oldest = handles[0];
+  if (oldest) {
+    const res = await callTool(session, "ctx_fetch", { handle: oldest });
+    if (res.result?.isError === true) ok("D1: entry cũ nhất đã bị evict để giữ cap (ctx_fetch báo lỗi rõ)");
+    else bad("D1: DB dưới cap mà entry cũ vẫn còn — evict không chạy");
+  }
+}
+
+// ── D1: một entry lớn hơn cả cap ⇒ KHÔNG lưu, kết quả tool giữ nguyên ────
+{
+  const dataDir = join(ROOT, "cap-single");
+  const before = logs.length;
+  const session = loadSession({
+    CONTEXT_MODE_DATA_DIR: dataDir,
+    CONTEXT_MODE_MAX_DB_MB: "1",
+    CONTEXT_MODE_MIN_BYTES: "1000",
+  });
+  const text = bigText(40000);
+  const event = { toolName: "bash", input: { command: "huge" }, content: [{ type: "text", text }] };
+  const original = JSON.stringify(event.content);
+  let patch;
+  let error;
+  try {
+    patch = await session.toolResult(event);
+  } catch (e) {
+    error = e;
+  }
+  if (error) bad(`D1 (entry quá cap): handler THROW (${error})`);
+  if (patch === undefined && JSON.stringify(event.content) === original) {
+    ok("D1: entry lớn hơn cả cap ⇒ không externalize, kết quả tool giữ nguyên");
+  } else {
+    bad("D1: entry lớn hơn cả cap vẫn được lưu — DB vượt cap");
+  }
+  const warns = logs.slice(before).filter((l) => l.includes("WARN"));
+  if (warns.length === 1) ok("D1: đúng 1 dòng WARN cho entry quá cap");
+  else bad(`D1: ${warns.length} dòng WARN cho entry quá cap — phải đúng 1`);
+  const dbPath = join(dataDir, "context-mode.sqlite");
+  if (!existsSync(dbPath) || statSync(dbPath).size <= 1024 * 1024) {
+    ok("D1: DB không vượt 1 MiB khi entry quá cap");
+  } else {
+    bad(`D1: DB ${(statSync(dbPath).size / 1048576).toFixed(2)} MiB > 1 MiB`);
+  }
+}
+
+// ── D2/AC9: TTL dọn entry quá hạn, entry mới vẫn còn ─────────────────────
+{
+  const dataDir = join(ROOT, "ttl");
+  const session = loadSession({ CONTEXT_MODE_DATA_DIR: dataDir, CONTEXT_MODE_TTL_HOURS: "1" });
+  const text = bigText(2000);
+  const p1 = await session.toolResult({ toolName: "bash", input: { command: "ttl-1" }, content: [{ type: "text", text }] });
+  const h1 = (p1?.content?.[0]?.text ?? "").match(/handle: (ctx-[a-z0-9-]+)/)?.[1];
+  if (!h1) {
+    bad("D2: không lấy được handle đầu tiên cho test TTL");
+  } else {
+    const { DatabaseSync } = await import("node:sqlite");
+    const dbh = new DatabaseSync(join(dataDir, "context-mode.sqlite"));
+    dbh.prepare("UPDATE blobs SET created_at = ? WHERE handle = ?").run(Date.now() - 48 * 3600_000, h1);
+    dbh.close();
+
+    const p2 = await session.toolResult({ toolName: "bash", input: { command: "ttl-2" }, content: [{ type: "text", text }] });
+    const h2 = (p2?.content?.[0]?.text ?? "").match(/handle: (ctx-[a-z0-9-]+)/)?.[1];
+    const gone = await callTool(session, "ctx_fetch", { handle: h1 });
+    if (gone.error) bad(`D2: ctx_fetch handle quá hạn THROW (${gone.error})`);
+    else if (gone.result?.isError === true) ok("D2/AC9: entry quá TTL bị dọn (ctx_fetch báo lỗi rõ)");
+    else bad("D2/AC9: entry quá TTL vẫn còn — prune TTL không chạy");
+    if (h2) {
+      const alive = await callTool(session, "ctx_fetch", { handle: h2 });
+      if (!alive.error && alive.result?.isError !== true) ok("D2: entry mới vẫn đọc được sau khi dọn TTL");
+      else bad("D2: entry mới bị dọn oan cùng entry quá hạn");
+    } else {
+      bad("D2: insert thứ hai không trả handle");
+    }
   }
 }
 

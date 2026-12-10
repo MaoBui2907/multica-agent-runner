@@ -702,11 +702,15 @@ handler, so no tool call can ever be blocked) and:
 | What the agent gets | line count, byte count, the first ~40 and last ~20 lines, the handle, and how to query it |
 | Retrieval tools | `ctx_search(handle, query)` → FTS5 snippet + line numbers; `ctx_fetch(handle, startLine, endLine)` → raw output, **byte-identical** (SHA-256 verified) |
 | Failure mode | fail-soft: any error (DB cannot open, write fails, FTS5 missing, bad regex) prints **one** WARN and disables the extension for the rest of the session. It never breaks a run and never retries |
+| FTS index bound | only the first **20,000 non-empty lines** of one entry are indexed (`MAX_INDEX_LINES`), so `ctx_search` cannot find a match past that line. The summary reports `fts_lines: N`; `ctx_fetch` always returns the full raw output regardless |
 
 **Security.** No network, no telemetry. The store holds raw tool output, so it
 lives **outside the workdir** (`/home/agent/.context-mode` by default) with the
-directory at `0700` and the DB file at `0600`, pruned by TTL and a size cap.
-**Output content is never written to the log** — only sizes, counts and handles.
+directory at `0700` and the DB file at `0600`, pruned by TTL and a **hard size
+cap that is re-checked after every write** (the cap used to be checked once, at
+first open, which let the file grow without bound inside a session — QA D1,
+HYP-439). **Output content is never written to the log** — only sizes, counts
+and handles.
 
 **Env (pod level only — read once when the extension loads).** There is no
 per-agent switch by design; a pod-wide default is what was approved.
@@ -718,7 +722,7 @@ per-agent switch by design; a pod-wide default is what was approved.
 | `CONTEXT_MODE_EXCLUDE_COMMANDS` | `multica\|git diff\|git show` | regex on the `bash` command text; matching output is never rewritten |
 | `CONTEXT_MODE_DATA_DIR` | `/home/agent/.context-mode` | store location, outside the workdir |
 | `CONTEXT_MODE_TTL_HOURS` | `24` | entries older than this are pruned |
-| `CONTEXT_MODE_MAX_DB_MB` | `256` | size cap; oldest entries are pruned first |
+| `CONTEXT_MODE_MAX_DB_MB` | `256` | **hard cap**, re-checked after every write: oldest entries are evicted (never the one just written) until the file is under the cap. An output bigger than the whole cap is **not stored** — the tool result is returned untouched and one WARN is logged |
 | `CONTEXT_MODE_MAX_FETCH_BYTES` | `1048576` | cap on one `ctx_fetch` response |
 | `CONTEXT_MODE_SELFTEST` | unset (off) | `=1` proves `node:sqlite` + FTS5 work in **this** runtime and logs `context_mode selftest = ok` (AC8). Diagnostic only — leave it unset in production |
 
