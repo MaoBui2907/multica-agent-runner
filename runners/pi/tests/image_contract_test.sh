@@ -205,8 +205,11 @@ case "$IMAGE_VARIANT" in
                 want_absent="cargo rustc playwright tts gdb ffmpeg make g++ pip3" ;;
   engineer)     want_present="git jq rsync python3 sqlite3 cargo rustc rustfmt clippy-driver playwright gdb make g++ pkg-config"
                 want_absent="tts ffmpeg ffprobe" ;;
-  editor)       want_present="git jq rsync python3 sqlite3 playwright tts ffmpeg ffprobe"
-                want_absent="cargo rustc rustfmt clippy-driver gdb make g++ pip3" ;;
+  # pip3 KHÔNG nằm trong want_absent của editor: python3-pip được cài cho TTS lúc
+  # build (xem Dockerfile), nên nó là tool CÓ THẬT. Guard cho một tool thật chỉ bị
+  # che ⇒ cảm giác an toàn giả (CI run 48733758974 đỏ đúng ở dòng này).
+  editor)       want_present="git jq rsync python3 sqlite3 playwright tts ffmpeg ffprobe pip3"
+                want_absent="cargo rustc rustfmt clippy-driver gdb make g++" ;;
   *)            want_present=""; want_absent="" ;;
 esac
 for t in $want_present; do

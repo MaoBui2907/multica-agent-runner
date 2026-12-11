@@ -251,7 +251,13 @@ jobs:
             engineer)     LIMIT_MIB=2600 ;;
             editor)       LIMIT_MIB=2650 ;;
           esac
-          bash runners/pi/tests/image_size_report.sh --image "$IMAGE" | tee size-report.txt
+          # Script là artifact của HYP-448 và hard-require ENV PLAYWRIGHT_BROWSERS_PATH
+          # ở khối "chromium: bản đầy đủ vs headless-only". Variant orchestrator
+          # không có Playwright ⇒ khối đó FAIL và script exit 1 (đo được TỔNG
+          # unpacked TRƯỚC đó). Không sửa script (khác issue), cũng không `||true`
+          # mù: giữ rc để nói rõ trong log, và vẫn assert là ĐÃ đo được tổng.
+          report_rc=0
+          bash runners/pi/tests/image_size_report.sh --image "$IMAGE" | tee size-report.txt || report_rc=$?
           measured=$(sed -n 's/^TỔNG unpacked của image = \([0-9]*\) MiB$/\1/p' size-report.txt | head -n1)
           compressed=$(sed -n 's/^.* size = \([0-9]*\) bytes = \([0-9]*\) MiB compressed$/\2/p' size-report.txt | head -n1)
           if [ -z "$measured" ]; then
@@ -259,6 +265,9 @@ jobs:
             exit 1
           fi
           echo "SIZE $VARIANT: unpacked=${measured} MiB (ngưỡng ${LIMIT_MIB}) compressed=${compressed:-?} MiB"
+          if [ "$report_rc" -ne 0 ]; then
+            echo "::notice title=image_size_report.sh exit $report_rc::$VARIANT — script dừng ở khối chromium vì variant không có Playwright (giới hạn của artifact HYP-448); TỔNG unpacked/compressed ở trên là số thật đã đo."
+          fi
           if [ "$measured" -gt "$LIMIT_MIB" ]; then
             echo "::notice title=Size vượt ngưỡng::$VARIANT = ${measured} MiB > ${LIMIT_MIB} MiB (HYP-456 AC2) — cần CTO/reviewer quyết, CI không chặn."
           else
