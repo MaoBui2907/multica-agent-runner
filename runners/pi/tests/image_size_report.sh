@@ -51,11 +51,16 @@ mib() { awk -v b="$1" 'BEGIN{printf "%.0f", b/1048576}'; }
 BYTES="$("$ENGINE" image inspect --format '{{.Size}}' "$IMAGE")" || {
   echo "FAIL: không inspect được $IMAGE" >&2; exit 1; }
 echo
-echo "== tổng (uncompressed, docker inspect .Size)"
-echo "$IMAGE size = ${BYTES} bytes = $(mib "$BYTES") MiB"
+echo "== tổng theo image store (compressed, docker image inspect .Size)"
+# ĐƠN VỊ — đừng đổi nhãn này thành "uncompressed". Với image build/pull qua
+# buildkit/containerd như ở CI repo này, `.Size` là size ĐÃ NÉN trong store:
+# `node:22-bookworm-slim` = 79 981 809 B ở đây, khớp compressed tổng trên Docker
+# Hub (79 967 892 B), trong khi unpacked của nó ~240 MiB. Muốn số unpacked thì
+# dùng mục `du` bên dưới — đó là tổng trên đĩa.
+echo "$IMAGE size = ${BYTES} bytes = $(mib "$BYTES") MiB compressed"
 
 echo
-echo "== layer lớn nhất (docker history, compressed=false)"
+echo "== layer lớn nhất (docker history)"
 # 15 dòng đầu theo dung lượng; layer 0 B là metadata.
 "$ENGINE" history --format '{{.Size}}\t{{.CreatedBy}}' "$IMAGE" \
   | sort -h -r -k1,1 \
@@ -67,18 +72,29 @@ echo "== du theo đường dẫn tốn chỗ (đo TRONG image, uid 1000 đọc �
 RUNDIR() { "$ENGINE" run --rm --entrypoint sh "$IMAGE" -c "$1"; }
 RUNDIR '
   sum=0
+  # Chỉ liệt kê ở đây những đường dẫn KHÔNG lồng nhau: /usr/local/lib/rust/lib
+  # nằm trong /usr/local/lib/rust nên nếu để cả hai thì tổng bị cộng đôi.
   for p in /usr/local/lib/rust /usr/local/lib/pi-runner/tts \
            /usr/local/lib/pi-runner/playwright-browsers /usr/local/lib/node_modules \
-           /usr/local/lib/pi-bolt /usr/local/lib/rust/lib /usr/lib/python3/dist-packages; do
+           /usr/local/lib/pi-bolt /usr/lib/python3/dist-packages; do
     [ -e "$p" ] || continue
     v=$(du -sm "$p" | cut -f1); sum=$((sum + v))
     printf "%6d MiB  %s\n" "$v" "$p"
   done
-  # Tổng các đường dẫn đo được so với `inspect .Size` ở trên: hai số này phải
-  # xấp xỉ nhau. Lệch nhiều nghĩa là còn chỗ tốn dung lượng chưa được liệt kê
-  # (hoặc layer/du đang đếm khác nhau) — in ra để không ai phải cộng tay.
-  printf "%6d MiB  TỔNG các đường dẫn trên\n" "$sum"
+  printf "%6d MiB  TỔNG unpacked (các đường dẫn trên, không lồng nhau)\n" "$sum"
+  # Số trên là tổng TRÊN ĐĨA của các khối lớn nhất, tức mẫu số đúng khi so sánh
+  # phương án cắt bớt (các phương án cũng được đo bằng du). Nó KHÔNG bằng
+  # `inspect .Size` ở trên: `.Size` là size đã nén. Đừng chia MiB unpacked cho
+  # tổng compressed.
 ' || { echo "FAIL: du trong image lỗi" >&2; exit 1; }
+
+echo
+echo "== chromium: bản đầy đủ vs headless-only (chọn cái nào cũng là một phương án)"
+# Playwright cài 2 build: `chromium-*` (headed) và `chromium_headless_shell-*`
+# (headless). Runner chỉ chạy headless thì `playwright install --only-shell`
+# bỏ được build headed — in ra để biết chính xác bỏ được bao nhiêu MiB.
+RUNDIR 'du -sm "$PLAYWRIGHT_BROWSERS_PATH"/* 2>/dev/null | awk "{printf \"%6d MiB  %s\\n\", \$1, \$2}"' \
+  || { echo "FAIL: không đo được playwright-browsers" >&2; exit 1; }
 
 echo
 echo "== chuỗi GL/LLVM (chỉ apt kéo vào, runner headless không dùng)"
