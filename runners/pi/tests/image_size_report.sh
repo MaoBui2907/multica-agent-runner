@@ -66,12 +66,27 @@ echo
 echo "== du theo đường dẫn tốn chỗ (đo TRONG image, uid 1000 đọc được)"
 RUNDIR() { "$ENGINE" run --rm --entrypoint sh "$IMAGE" -c "$1"; }
 RUNDIR '
+  sum=0
   for p in /usr/local/lib/rust /usr/local/lib/pi-runner/tts \
            /usr/local/lib/pi-runner/playwright-browsers /usr/local/lib/node_modules \
            /usr/local/lib/pi-bolt /usr/local/lib/rust/lib /usr/lib/python3/dist-packages; do
-    [ -e "$p" ] && du -sm "$p" | awk -v p="$p" "{printf \"%6d MiB  %s\n\", \$1, p}"
+    [ -e "$p" ] || continue
+    v=$(du -sm "$p" | cut -f1); sum=$((sum + v))
+    printf "%6d MiB  %s\n" "$v" "$p"
   done
+  # Tổng các đường dẫn đo được so với `inspect .Size` ở trên: hai số này phải
+  # xấp xỉ nhau. Lệch nhiều nghĩa là còn chỗ tốn dung lượng chưa được liệt kê
+  # (hoặc layer/du đang đếm khác nhau) — in ra để không ai phải cộng tay.
+  printf "%6d MiB  TỔNG các đường dẫn trên\n" "$sum"
 ' || { echo "FAIL: du trong image lỗi" >&2; exit 1; }
+
+echo
+echo "== chuỗi GL/LLVM (chỉ apt kéo vào, runner headless không dùng)"
+# ffmpeg -> libavdevice -> libgl1 -> libglx0 -> libglx-mesa0 -> libgl1-mesa-dri ->
+# libllvm15. Chỉ in để quyết định phương án; vắng mặt là hợp lệ (0 MiB).
+RUNDIR "dpkg-query -W -f='\${Installed-Size}\t\${Package}\n' libllvm15 libgl1-mesa-dri libglx-mesa0 2>/dev/null \
+        | awk -F'\t' '{printf \"%6.1f MiB  %s\\n\", \$1/1024, \$2}' || true" \
+  || { echo "FAIL: không kiểm được chuỗi GL/LLVM" >&2; exit 1; }
 
 echo
 echo "== apt package tốn chỗ nhất (Installed-Size, đo trong image)"
