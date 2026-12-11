@@ -423,6 +423,16 @@ jobs:
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v3
 
+      # PHẢI login TRƯỚC `imagetools inspect`: package private mà đọc manifest
+      # anonymous ⇒ 401 và cả 6 leg verify đỏ ngay ở bước resolve (run
+      # 48742103131). Resolve cần auth nên login không còn phụ thuộc `skip`.
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
       - name: Resolve image ref + digest + platforms có trong manifest
         id: resolve
         shell: bash
@@ -453,14 +463,6 @@ jobs:
             echo "skip=true" >> "$GITHUB_OUTPUT"
             echo "::notice title=Không có $PLATFORM trong manifest::$VARIANT chỉ build: $HAVE — bỏ leg này (không phải lỗi image)."
           fi
-
-      - name: Log in to GHCR
-        if: steps.resolve.outputs.skip != 'true'
-        uses: docker/login-action@v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: pi must resolve with uid 1000 and no usable HOME
         if: steps.resolve.outputs.skip != 'true'
