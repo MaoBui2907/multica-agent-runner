@@ -17,6 +17,22 @@
 set -euo pipefail
 
 IMAGE="${1:-pi-runner:contract}"
+# HYP-456: image có 3 variant. `--variant <tên>` là TUỲ CHỌN nhưng CI luôn truyền
+# để bắt được "build đúng target nhưng tag nhầm" — variant đọc từ image được đối
+# chiếu với target mà job vừa build.
+EXPECT_VARIANT=""
+shift || true
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --variant) EXPECT_VARIANT="${2:?--variant cần giá trị}"; shift ;;
+    *) echo "FAIL: tham số lạ: $1" >&2; exit 2 ;;
+  esac
+  shift
+done
+case "${EXPECT_VARIANT:-x}" in
+  x|orchestrator|engineer|editor) ;;
+  *) echo "FAIL: --variant phải là orchestrator|engineer|editor" >&2; exit 2 ;;
+esac
 REPO_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)
 ENTRYPOINT="$REPO_ROOT/runners/pi/entrypoint.sh"
 MANIFEST="$REPO_ROOT/deploy/k8s/pi-runner.yaml"
@@ -103,10 +119,54 @@ if grep -qE '^ENV NODE_PATH=/usr/local/lib/node_modules$' "$DOCKERFILE"; then
 else
   bad "Dockerfile: thiếu NODE_PATH=/usr/local/lib/node_modules — agent vẫn phải cài playwright ở từng run"
 fi
-if grep -qF 'playwright install --with-deps chromium' "$DOCKERFILE"; then
-  ok "Dockerfile: có 'playwright install --with-deps chromium' (browser + shared lib, không cần mạng lúc chạy)"
+if grep -qF 'playwright install --with-deps --only-shell chromium' "$DOCKERFILE"; then
+  ok "Dockerfile: 'playwright install --with-deps --only-shell chromium' (browser + shared lib, chỉ headless shell)"
 else
-  bad "Dockerfile: thiếu 'playwright install --with-deps chromium' — image sẽ không có browser dùng được"
+  bad "Dockerfile: thiếu 'playwright install --with-deps --only-shell chromium' — image sẽ thiếu browser hoặc mang lại 414 MiB headed"
+fi
+
+# ── 3 variant: một Dockerfile, ba target (HYP-456) ───────────
+# Guard TĨNH: quay lại image một-khối (mất target) thì `docker build --target`
+# đỏ ở CI sau ~1 phút build; phải đỏ ngay ở đây.
+for variant_name in orchestrator engineer editor; do
+  if grep -qxF "FROM base AS $variant_name" "$DOCKERFILE"; then
+    ok "Dockerfile: có target '$variant_name'"
+  else
+    bad "Dockerfile: thiếu target '$variant_name' (--target $variant_name sẽ fail)"
+  fi
+done
+if grep -qF '"rust-src ' "$DOCKERFILE"; then
+  bad "Dockerfile: vẫn cài rust-src (83 MiB đã chốt bỏ — HYP-456)"
+else
+  ok "Dockerfile: không cài rust-src"
+fi
+# editor: static ffmpeg, pin version + sha256 cả 2 arch (không 'latest').
+for pin_line in 'ARG FFMPEG_VERSION=[0-9]' 'ARG FFMPEG_SHA256_AMD64=[0-9a-f]{64}' 'ARG FFMPEG_SHA256_ARM64=[0-9a-f]{64}'; do
+  if grep -qE "^$pin_line" "$DOCKERFILE"; then
+    ok "Dockerfile: có '$pin_line' (static ffmpeg pin được)"
+  else
+    bad "Dockerfile: thiếu '$pin_line' — static ffmpeg không rollback được"
+  fi
+done
+# Base KHÔNG được cài apt ffmpeg (chuỗi GL/LLVM 137 MiB) — editor dùng static.
+# Chỉ đọc DÒNG DANH SÁCH PACKAGE của lệnh apt trong base (dòng thụt lề, không phải
+# comment): grep cả stage sẽ khớp chữ "ffmpeg" trong comment giải thích việc bỏ nó.
+BASE_PKGS=$(sed -n '/^FROM node:22-bookworm-slim AS base$/,/^FROM base AS engineer$/p' "$DOCKERFILE" \
+  | sed -n '/apt-get install/,/rm -rf \/var\/lib\/apt\/lists/p' \
+  | grep -oE '^[[:space:]]+[A-Za-z0-9.+_-]+' | tr -d '[:space:]' | sort -u)
+base_forbidden=""
+for pkg in g++ make pkg-config python3-pip git-lfs gdb ffmpeg; do
+  if grep -qxF "$pkg" <<<"$BASE_PKGS"; then base_forbidden="$base_forbidden $pkg"; fi
+done
+if [ -n "$BASE_PKGS" ] && [ -z "$base_forbidden" ]; then
+  ok "Dockerfile: apt của base không cài g++/make/pkg-config/python3-pip/git-lfs/gdb/ffmpeg (không trả 100+ MiB cho CẢ 3 variant)"
+else
+  bad "Dockerfile: apt của base vẫn cài tool đã chốt cắt:$base_forbidden (packages: $(tr '\n' ' ' <<<"$BASE_PKGS"))"
+fi
+if grep -qxF 'COPY --chmod=0755 variant-guard            /usr/local/lib/pi-runner/variant-guard' "$DOCKERFILE"; then
+  ok "Dockerfile: COPY variant-guard (gọi tool bị cấm ⇒ exit 127 kèm tên tool + variant)"
+else
+  bad "Dockerfile: không COPY variant-guard — tool bị cấm chỉ 'not found' trần"
 fi
 
 command -v docker >/dev/null 2>&1 || {
@@ -114,9 +174,63 @@ command -v docker >/dev/null 2>&1 || {
   exit 1
 }
 docker image inspect "$IMAGE" >/dev/null 2>&1 || {
-  echo "IMAGE-CONTRACT: FAIL (không thấy image $IMAGE — build 'docker build -t $IMAGE runners/pi' trước)" >&2
+  echo "IMAGE-CONTRACT: FAIL (không thấy image $IMAGE — build 'docker build --target <variant> -t $IMAGE runners/pi' trước)" >&2
   exit 1
 }
+
+# ── Variant của image (HYP-456): đọc TỪ image, không đoán ────
+# Nguồn sự thật là /usr/local/lib/pi-runner/variant.conf sinh lúc build. Image
+# không có file này = image một-khối cũ ⇒ variant chưa tồn tại, không thể kiểm
+# "có/không có tool" — nói thẳng thay vì bỏ qua.
+IMAGE_VARIANT=$(docker run --rm --entrypoint sh "$IMAGE" \
+  -c 'sed -n "s/^variant=//p" /usr/local/lib/pi-runner/variant.conf 2>/dev/null | head -n1' 2>/dev/null || true)
+case "$IMAGE_VARIANT" in
+  orchestrator|engineer|editor) ok "image là variant '$IMAGE_VARIANT'" ;;
+  *) bad "image không khai variant (variant.conf thiếu hoặc rỗng) — image không build từ runners/pi/Dockerfile 3-target" ;;
+esac
+if [ -n "$EXPECT_VARIANT" ]; then
+  if [ "$IMAGE_VARIANT" = "$EXPECT_VARIANT" ]; then
+    ok "--variant $EXPECT_VARIANT khớp variant của image (không build nhầm target rồi tag)"
+  else
+    bad "--variant $EXPECT_VARIANT nhưng image là '$IMAGE_VARIANT' — job đã build/tag nhầm target"
+  fi
+fi
+
+# Ma trận kỳ vọng, viết ĐỘC LẬP với variant.conf: nếu ai sửa conf để khớp một
+# image sai thì các dòng dưới vẫn đỏ. Tool "bị cấm" phải resolve vào variant-guard
+# và CHẾT với tên tool + tên variant (AC3+AC4: assert vắng mặt, không pass bằng
+# cách bỏ qua im lặng).
+case "$IMAGE_VARIANT" in
+  orchestrator) want_present="git jq rsync python3 sqlite3 file pi multica"
+                want_absent="cargo rustc playwright tts gdb ffmpeg make g++ pip3" ;;
+  engineer)     want_present="git jq rsync python3 sqlite3 cargo rustc rustfmt clippy-driver playwright gdb make g++ pkg-config"
+                want_absent="tts ffmpeg ffprobe" ;;
+  editor)       want_present="git jq rsync python3 sqlite3 playwright tts ffmpeg ffprobe"
+                want_absent="cargo rustc rustfmt clippy-driver gdb make g++ pip3" ;;
+  *)            want_present=""; want_absent="" ;;
+esac
+for t in $want_present; do
+  if docker run --rm --user 1000:1000 --entrypoint sh "$IMAGE" -c "command -v '$t'" >/dev/null 2>&1; then
+    ok "variant $IMAGE_VARIANT: có $t (uid 1000 resolve được)"
+  else
+    bad "variant $IMAGE_VARIANT: THIẾU $t — variant này phải có"
+  fi
+done
+for t in $want_absent; do
+  probe_out=$(docker run --rm --user 1000:1000 --entrypoint sh "$IMAGE" \
+    -c "'$t' --version" 2>&1) && probe_rc=0 || probe_rc=$?
+  probe_path=$(docker run --rm --user 1000:1000 --entrypoint sh "$IMAGE" \
+    -c "command -v '$t' || true" 2>/dev/null)
+  if [ "$probe_rc" -eq 0 ]; then
+    bad "variant $IMAGE_VARIANT: $t CHẠY ĐƯỢC ($probe_path) — tool này đã chốt bỏ khỏi variant"
+  elif [ "$probe_path" != "/usr/local/lib/pi-runner/variant-guard.d/$t" ]; then
+    bad "variant $IMAGE_VARIANT: $t không resolve vào variant-guard (path='$probe_path') — lỗi sẽ im lặng hoặc guard bị che"
+  elif ! grep -qF "'$t'" <<<"$probe_out" || ! grep -qF "RUNNER_VARIANT=$IMAGE_VARIANT" <<<"$probe_out"; then
+    bad "variant $IMAGE_VARIANT: gọi $t không nêu tên tool + tên variant ('$probe_out')"
+  else
+    ok "variant $IMAGE_VARIANT: $t vắng mặt đúng cách (exit $probe_rc, message nêu tool + variant)"
+  fi
+done
 
 # Phép thử 0440 bên dưới chỉ có nghĩa nếu process chạy bằng user thường: root
 # luôn đọc được file 0440, nên đổi `USER` trong Dockerfile sẽ làm test xanh-giả.
@@ -206,7 +320,11 @@ run_image() {
   shift 2
   local -a args=(
     --rm
-    -e "PATH=$STUB_DST:/usr/local/bin:/usr/bin:/bin"
+    # HYP-456: PATH phải giữ 3 thư mục mà image thật có (gate-bin, rust/bin,
+    # variant-guard.d). Thiếu chúng thì bước kiểm "tool bắt buộc của variant"
+    # trong entrypoint đỏ oan — và tệ hơn: nó không còn là đường PATH thật của
+    # pod, nên test sẽ xanh-giả về đúng thứ nó định nghiệm thu.
+    -e "PATH=$STUB_DST:/usr/local/lib/pi-runner/gate-bin:/usr/local/lib/rust/bin:/usr/local/lib/pi-runner/variant-guard.d:/usr/local/bin:/usr/bin:/bin"
     -e "STUB_ARGV=$OUT_DST/argv.log"
     --mount "type=bind,src=$STUB_BIN,dst=$STUB_DST,readonly"
     --mount "type=bind,src=$dir/out,dst=$OUT_DST"
@@ -255,6 +373,14 @@ else
 fi
 assert_daemon_last "case1"
 # Không override RUNNER_ENV_FILE ⇒ phép thử chứng minh default path trùng mount.
+# AC4: RUNNER_VARIANT phải được IN RA trong log khởi động. Kiểm trên case1 (một
+# lần start bình thường) chứ không chỉ đọc source: biến có trong file mà không
+# được log thì người vận hành vẫn không biết pod chạy variant nào.
+if [ -n "$IMAGE_VARIANT" ] && grep -qF "RUNNER_VARIANT=$IMAGE_VARIANT" "$CASE_DIR/out/stdout.log"; then
+  ok "case1 log khởi động in RUNNER_VARIANT=$IMAGE_VARIANT (AC4)"
+else
+  bad "case1 log khởi động KHÔNG in RUNNER_VARIANT (cần 'RUNNER_VARIANT=<variant>')"
+fi
 if grep -qF "env_file        = $ENV_DST (1 keys)" "$CASE_DIR/out/stdout.log"; then
   ok "case1 entrypoint source đúng default path $ENV_DST (1 key)"
 else

@@ -252,8 +252,8 @@ RUN set -eux; \
 # đó guard bị che và lỗi sẽ im lặng.
 #
 # base để trống cả hai danh sách: nó không phải image để chạy.
-ENV PC_GUARDED=""
-ENV PC_REQUIRED=""
+ARG PC_GUARDED=""
+ARG PC_REQUIRED=""
 RUN set -eux; \
     printf '%s\n' \
       '# Sinh bởi runners/pi/Dockerfile (HYP-456) — đừng sửa trong image.' \
@@ -475,8 +475,8 @@ RUN set -eux; \
 # ── variant.conf: tool bắt buộc + tool bị cấm của engineer ─
 # Bị cấm ở engineer: TTS (652 MiB model) và ffmpeg/ffprobe apt (transcode không
 # phải việc của engineer). Chromium, Rust, gdb, make/g++ ĐỀU có.
-ENV PC_GUARDED="tts ffmpeg ffprobe"
-ENV PC_REQUIRED="node npm pi pi-bolt multica git jq rsync python3 sqlite3 file tini gh cargo rustc rust-gdb rustfmt clippy-driver playwright gdb make g++ pkg-config"
+ARG PC_GUARDED="tts ffmpeg ffprobe"
+ARG PC_REQUIRED="node npm pi pi-bolt multica git jq rsync python3 sqlite3 file tini gh cargo rustc rust-gdb rustfmt clippy-driver playwright gdb make g++ pkg-config"
 RUN set -eux; \
     printf '%s\n' \
       '# Sinh bởi runners/pi/Dockerfile (HYP-456) — đừng sửa trong image.' \
@@ -695,11 +695,11 @@ RUN set -eux; \
     rm -rf /tmp/gate-ls
 
 # ── variant.conf: tool bắt buộc + tool bị cấm của editor ──
-# Bị cấm ở editor: toàn bộ toolchain build Rust/compiler/pip/rsync của engineer?
-# Không — rsync/python3 là base. Chỉ cấm những tool đã bỏ thật: Rust, compiler,
-# gdb, pip (không cần `pip install` trong pod editor).
-ENV PC_GUARDED="cargo rustc rust-gdb rustfmt clippy-driver cargo-fmt cargo-clippy gcc g++ cc make pkg-config gdb pip3 pip"
-ENV PC_REQUIRED="node npm pi pi-bolt multica git jq rsync python3 python3-pip sqlite3 file tini gh playwright tts ffmpeg ffprobe"
+# Bị cấm ở editor: toolchain build/Rust/debug. pip3 thì CÓ (python3-pip cho TTS)
+# nên không nằm trong danh sách cấm — guard cho một tool thật chỉ bị che và tạo
+# cảm giác an toàn giả.
+ARG PC_GUARDED="cargo rustc rust-gdb rustfmt clippy-driver cargo-fmt cargo-clippy gcc g++ cc make pkg-config gdb"
+ARG PC_REQUIRED="node npm pi pi-bolt multica git jq rsync python3 sqlite3 file tini gh playwright tts ffmpeg ffprobe pip3"
 RUN set -eux; \
     printf '%s\n' \
       '# Sinh bởi runners/pi/Dockerfile (HYP-456) — đừng sửa trong image.' \
@@ -730,8 +730,8 @@ USER root
 # ── variant.conf: tool bắt buộc + tool bị cấm của orchestrator ──
 # Orchestrator điều phối (multica daemon + pi) chứ không build, không browser,
 # không TTS. Mọi tool của 2 variant kia đều bị cấm ở đây.
-ENV PC_GUARDED="cargo rustc rust-gdb rustfmt clippy-driver cargo-fmt cargo-clippy playwright tts gcc g++ cc make pkg-config gdb ffmpeg ffprobe pip3 pip"
-ENV PC_REQUIRED="node npm pi pi-bolt multica git jq rsync python3 sqlite3 file tini gh"
+ARG PC_GUARDED="cargo rustc rust-gdb rustfmt clippy-driver cargo-fmt cargo-clippy playwright tts gcc g++ cc make pkg-config gdb ffmpeg ffprobe pip3 pip"
+ARG PC_REQUIRED="node npm pi pi-bolt multica git jq rsync python3 sqlite3 file tini gh"
 RUN set -eux; \
     printf '%s\n' \
       '# Sinh bởi runners/pi/Dockerfile (HYP-456) — đừng sửa trong image.' \

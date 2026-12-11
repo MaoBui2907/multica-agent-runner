@@ -45,6 +45,15 @@ probe=$(docker run --rm --user 1000:1000 -e HOME=/home/agent --entrypoint sh "$I
   if ffmpeg -version >/dev/null 2>&1; then echo ffmpeg_rc=0; else echo ffmpeg_rc=1; fi
   printf "ffprobe_path=%s\n" "$(command -v ffprobe)"
   if ffprobe -version >/dev/null 2>&1; then echo ffprobe_rc=0; else echo ffprobe_rc=1; fi
+  # HYP-456: variant không có ffmpeg vẫn có thể resolve được `ffprobe` qua
+  # variant-guard (symlink ⇒ exit 127). "Có đường dẫn" không phải "có tool", nên
+  # phân loại tại đây thay vì so đường dẫn tuyệt đối (editor dùng static ffmpeg ở
+  # /usr/local/bin, không phải /usr/bin).
+  case "$(command -v ffprobe 2>/dev/null)" in
+    "/usr/local/lib/pi-runner/gate-bin/"*) echo ffprobe_kind=gated ;;
+    "") echo ffprobe_kind=missing ;;
+    *) if ffprobe -version >/dev/null 2>&1; then echo ffprobe_kind=real; else echo ffprobe_kind=broken; fi ;;
+  esac
 ' 2>/dev/null) || {
   echo "MEDIA-TOOLCHAIN: FAIL (docker run thất bại với $IMAGE)" >&2
   exit 1
@@ -79,7 +88,11 @@ check "ffmpeg resolve qua gate"                     "$(field ffmpeg_path)"    "$
 check "ffmpeg resolve qua gate trong bash -lc"      "$(field ffmpeg_login)"   "$GATE/ffmpeg"
 check "ffmpeg resolve qua gate trong sh -lc"        "$(field ffmpeg_shlogin)" "$GATE/ffmpeg"
 check "ffmpeg -version exit 0"                      "$(field ffmpeg_rc)"      "0"
-check "ffprobe KHÔNG bị gate (= /usr/bin/ffprobe)"  "$(field ffprobe_path)"   "/usr/bin/ffprobe"
+# HYP-456: editor dùng static ffmpeg ⇒ ffprobe nằm ở /usr/local/bin (apt ffmpeg
+# đã bỏ). Bất biến cần kiểm là "ffprobe là binary THẬT và không bị gate" — so
+# đường dẫn tuyệt đối sẽ đỏ oan trên editor, còn "không nằm dưới gate-bin" sẽ
+# XANH-GIẢ trên variant không có ffmpeg (variant-guard cũng không nằm dưới gate).
+check "ffprobe là binary thật, KHÔNG bị gate"        "$(field ffprobe_kind)"  "real"
 check "ffprobe -version exit 0"                     "$(field ffprobe_rc)"     "0"
 
 echo

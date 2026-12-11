@@ -36,7 +36,12 @@ jobs:
       # được khi có thêm biến phụ thuộc môi trường". Job `build` có
       # `needs: entrypoint-contract`, nên contract fail là KHÔNG build/push image
       # (cả khi release bằng tag `v*`).
-      - name: Behaviour test — start cần đúng MULTICA_SERVER_URL + PAT
+      #
+      # HYP-456: trong bộ này có các case VARIANT — thiếu tool bắt buộc ⇒ chết kèm
+      # tên tool + tên variant; RUNNER_VARIANT lệch image ⇒ chết; gọi tool bị cấm
+      # ⇒ exit 127 kèm tên tool + variant. Đây là cổng duy nhất đỏ được khi ai đó
+      # nới fail-closed mà không cần docker.
+      - name: Behaviour test — start cần đúng MULTICA_SERVER_URL + PAT, variant fail-closed
         shell: bash
         run: bash runners/pi/tests/entrypoint_test.sh
 
@@ -56,12 +61,6 @@ jobs:
       # (`--import`), nên KHÔNG cần `npm install`, không cần binary `pi`, không
       # mạng. Lớp "load bằng pi thật" tự SKIP khi máy không có `pi` (runner
       # GitHub không cài Pi), nên step này không thể đỏ vì thiếu binary.
-      #
-      # Đây là step DUY NHẤT đỏ được khi ai đó gỡ cơ chế: cơ chế chính là file
-      # extension, và mutation check (gỡ `mutable.timeout = …` ⇒ 18 assertion
-      # FAIL) chỉ quan sát được từ test này. `entrypoint_test.sh` chỉ kiểm việc
-      # copy file, `image_contract_test.sh` chỉ kiểm image có file — cả hai vẫn
-      # xanh trên một extension rỗng ruột.
       - name: Bash timeout guard — offline behaviour (trần 1200s, không bọc chuỗi, không throw)
         shell: bash
         run: bash runners/pi/tests/bash_timeout_extension_test.sh
@@ -69,13 +68,8 @@ jobs:
       # HYP-439: extension context-mode (externalize output tool lớn vào SQLite
       # FTS5, default ON, toggle ở tầng pod). Cùng kiểu với 2 extension trên:
       # offline, fake `pi`, stub `typebox` qua module resolver ⇒ không `npm
-      # install`, không mạng, không cần binary `pi`. Lớp "load bằng pi thật" tự
-      # SKIP khi máy không có `pi`; bằng chứng trong image là job `image-contract`
-      # (`context_mode_image_test.sh`).
-      #
-      # Đây là step DUY NHẤT đỏ được khi ai đó gỡ cơ chế: mutation check cho
-      # AC1/AC2/AC3 (xem đầu file test) làm test này đỏ, trong khi
-      # `entrypoint_test.sh` / `image_contract_test.sh` chỉ kiểm việc copy file.
+      # install`, không mạng, không cần binary `pi`. Bằng chứng trong image là job
+      # `image-contract` (`context_mode_image_test.sh`).
       - name: Context mode — offline behaviour (default ON, exclude, fail-soft, byte-identical fetch)
         shell: bash
         run: bash runners/pi/tests/context_mode_extension_test.sh
@@ -110,100 +104,85 @@ jobs:
         shell: bash
         run: bash runners/pi/tests/rust_size_budget_test.sh
 
-  # Nghiệm thu AC3 của HYP-108 trên IMAGE THẬT: biến từ file mount (Secret
-  # /run/secrets/env/runner.env) phải tới được env của process `daemon start`
-  # trong container, uid 1000 đọc được file 0440, và MULTICA_SERVER_URL chỉ từ
-  # file là đủ start. Build local, KHÔNG push, không login GHCR.
+  # Nghiệm thu AC3/AC4 của HYP-456 trên IMAGE THẬT, MỘT LẦN CHO MỖI VARIANT:
+  # tool của variant phải có, tool đã bỏ phải VẮNG MẶT và vắng mặt ồn ào (gọi vào
+  # ⇒ exit 127 kèm tên tool + tên variant). Build local, KHÔNG push.
   image-contract:
-    name: Image contract — env file tới daemon start
+    name: Image contract — ${{ matrix.variant }}
     needs: entrypoint-contract
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [orchestrator, engineer, editor]
     # NGUỒN SỐ DUY NHẤT của budget dung lượng toolchain Rust (HYP-332 D7, HYP-335).
     # Step đo truyền số này vào `rust_size_budget.sh`; `rust_size_budget_test.sh`
     # assert con số trong README.md bằng đúng giá trị ở đây, nên tài liệu không
     # trôi và không có chỗ thứ hai nào được hardcode.
     env:
       RUST_LIBRUST_BUDGET_MB: "750"
+      VARIANT: ${{ matrix.variant }}
+      IMAGE: pi-runner:${{ matrix.variant }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Build image (local only)
+      - name: Build image (${{ matrix.variant }})
         shell: bash
-        run: docker build -t pi-runner:contract runners/pi
+        run: docker build --target "$VARIANT" -t "$IMAGE" runners/pi
 
-      - name: Env file contract on the real image
+      - name: Variant contract — tool có/không có, RUNNER_VARIANT, env file
         shell: bash
-        run: bash runners/pi/tests/image_contract_test.sh pi-runner:contract
+        run: bash runners/pi/tests/image_contract_test.sh "$IMAGE" --variant "$VARIANT"
 
       # HYP-439 AC8: node:sqlite + FTS5 với node CỦA IMAGE, extension load được
       # trong binary `pi` thật của image, DB 0600, và tắt bằng env ⇒ không DB.
-      # Không có bước này thì "chạy được trong image" chỉ là suy đoán từ máy agent.
+      # Extension là khối chung của cả 3 variant nên chạy ở cả 3 (engineer/editor
+      # dùng media nhưng context-mode là của mọi agent).
       - name: Context mode on the real image — node:sqlite + FTS5 trong binary pi (uid 1000)
         shell: bash
-        run: bash runners/pi/tests/context_mode_image_test.sh pi-runner:contract
+        run: bash runners/pi/tests/context_mode_image_test.sh "$IMAGE"
 
-      - name: Media toolchain — ffmpeg gated, ffprobe not (uid 1000)
+      # ── Các contract theo variant: có thì nghiệm thu, không có thì assert
+      # VẮNG MẶT (`--expect-missing`). Không được skip im lặng: một variant lỡ
+      # mang tool của variant khác là ~100–700 MiB quay lại image.
+      - name: Media toolchain — ffmpeg gated, ffprobe real (editor)
+        if: matrix.variant == 'editor'
         shell: bash
-        run: bash runners/pi/tests/media_toolchain_test.sh pi-runner:contract
+        run: bash runners/pi/tests/media_toolchain_test.sh "$IMAGE"
+      - name: Media toolchain control — must fail on variants without ffmpeg
+        if: matrix.variant != 'editor'
+        shell: bash
+        run: bash runners/pi/tests/media_toolchain_test.sh "$IMAGE" --expect-missing
 
-      # Negative control: base image không có ffmpeg, nên đúng các phép thử trên
-      # phải FAIL ở đó. Step này xanh ⇒ assertion ở trên không xanh-giả.
-      - name: Media toolchain control — must fail on the bare base image
+      - name: Playwright toolchain — chromium headless shell launch, offline (uid 1000)
+        if: matrix.variant != 'orchestrator'
         shell: bash
-        # Base image lấy từ FROM của Dockerfile để control không lệch khỏi base
-        # thật; pull tường minh vì build của job này không để lại tag base.
-        run: |
-          BASE=$(sed -n 's/^FROM \([^ ]*\).*/\1/p' runners/pi/Dockerfile | head -n 1)
-          docker pull "$BASE"
-          bash runners/pi/tests/media_toolchain_test.sh "$BASE" --expect-missing
+        run: bash runners/pi/tests/playwright_toolchain_test.sh "$IMAGE"
+      - name: Playwright control — must fail on orchestrator
+        if: matrix.variant == 'orchestrator'
+        shell: bash
+        run: bash runners/pi/tests/playwright_toolchain_test.sh "$IMAGE" --expect-missing
 
-      # HYP-426: AC1 trên image thật — một run SẠCH (uid 1000, `--network none`)
-      # phải launch được Chromium headless và chụp screenshot mà không cài gì.
-      # Không mạng là điều kiện bắt buộc: nếu image thiếu browser, Playwright sẽ
-      # thử tải ở lần launch đầu và phép thử không thể xanh nhờ egress.
-      - name: Playwright toolchain — chromium headless launch, offline (uid 1000)
+      - name: Rust toolchain — build/test/fmt/clippy + gdb, gated (engineer)
+        if: matrix.variant == 'engineer'
         shell: bash
-        run: bash runners/pi/tests/playwright_toolchain_test.sh pi-runner:contract
-
-      # Negative control: base image không có Playwright, nên mọi phép thử phụ
-      # thuộc Playwright ở trên phải FAIL ở đó. Step này xanh ⇒ assertion không
-      # xanh-giả (và mutation "bỏ block Playwright trong Dockerfile" làm step
-      # trên đỏ).
-      - name: Playwright control — must fail on the bare base image
+        run: bash runners/pi/tests/rust_toolchain_test.sh "$IMAGE"
+      - name: Rust toolchain control — must fail on variants without Rust
+        if: matrix.variant != 'engineer'
         shell: bash
-        run: |
-          BASE=$(sed -n 's/^FROM \([^ ]*\).*/\1/p' runners/pi/Dockerfile | head -n 1)
-          docker pull "$BASE"
-          bash runners/pi/tests/playwright_toolchain_test.sh "$BASE" --expect-missing
-
-      # HYP-332 trên image thật, uid 1000: build/test/fmt/clippy một project Rust,
-      # backtrace + `gdb -batch -ex run -ex bt` có frame `src/main.rs:`, và
-      # cargo/rustc đi qua heavy-work gate mà nested call (cargo→rustc,
-      # cargo→clippy-driver) KHÔNG đòi slot thứ hai (PI_BUILD_SLOTS=1).
-      - name: Rust toolchain — build/test/fmt/clippy + gdb, gated (uid 1000)
-        shell: bash
-        run: bash runners/pi/tests/rust_toolchain_test.sh pi-runner:contract
-
-      # Negative control: base image không có Rust, nên mọi assertion phụ thuộc
-      # Rust ở trên phải FAIL ở đó. Step này xanh ⇒ assertion không xanh-giả, và
-      # mutation "bỏ block Rust trong Dockerfile" sẽ làm step trên đỏ.
-      - name: Rust toolchain control — must fail on the bare base image
-        shell: bash
-        run: |
-          BASE=$(sed -n 's/^FROM \([^ ]*\).*/\1/p' runners/pi/Dockerfile | head -n 1)
-          docker pull "$BASE"
-          bash runners/pi/tests/rust_toolchain_test.sh "$BASE" --expect-missing
+        run: bash runners/pi/tests/rust_toolchain_test.sh "$IMAGE" --expect-missing
 
       # Egress crates.io từ trong image bằng uid 1000, dep pinned (không "latest"):
       # thiếu egress là sự cố thật của runner, nên đỏ chứ không skip. `cargo` đi
       # qua gate như mọi lần build khác, nên step này cũng tập luôn đường gate.
       - name: Rust egress — cargo fetch một dep pinned từ crates.io (uid 1000)
+        if: matrix.variant == 'engineer'
         shell: bash
         run: |
           docker run --rm -i --user 1000:1000 -e HOME=/home/agent \
-            --entrypoint sh pi-runner:contract -s <<'EOS'
+            --entrypoint sh "$IMAGE" -s <<'EOS'
           set -eu
           T=$HOME/tmp-rust-egress
           rm -rf "$T"; mkdir -p "$T/src"
@@ -225,11 +204,10 @@ jobs:
           rm -rf "$T" "$HOME/.cargo"
           EOS
 
-      # Bảng sha256 per-arch trong Dockerfile phải khớp tarball thật. arm64 là
-      # thứ dễ sai nhất và chỉ lộ ra ở job `build` multi-arch (sau push main/tag),
-      # nên verify ngay trên PR: đọc bảng sha TỪ Dockerfile + tải tarball arm64 +
-      # `sha256sum -c`. Build arm64 đầy đủ vẫn do job `build` làm (QEMU vượt 30 phút).
+      # Bảng sha256 per-arch trong Dockerfile phải khớp tarball thật. Không cần
+      # docker: đọc bảng sha TỪ Dockerfile + tải tarball arm64 + `sha256sum -c`.
       - name: Rust dist checksums — bảng sha trong Dockerfile khớp tarball arm64
+        if: matrix.variant == 'engineer'
         shell: bash
         run: bash runners/pi/tests/rust_dist_checksums.sh arm64
 
@@ -237,127 +215,142 @@ jobs:
       # cả hai ngôn ngữ phải ra WAV đúng sample rate (24kHz vi / 44.1kHz en), và
       # thiếu model của một ngôn ngữ thì exit 3 chứ không fallback sang engine kia.
       - name: TTS contract on the real image (uid 1000)
+        if: matrix.variant == 'editor'
         shell: bash
-        run: docker run --rm --entrypoint sh pi-runner:contract /usr/local/lib/pi-runner/tests/tts_test.sh
+        run: docker run --rm --entrypoint sh "$IMAGE" /usr/local/lib/pi-runner/tests/tts_test.sh
 
-      # Bằng chứng 20–30s sinh TỪ IMAGE (lỗi 2 + 5 của gate QA trước): 2 WAV cùng
-      # một câu voiceover demo + wall/RTF/peak RSS, đo trong container, không mạng.
-      # Không có 2 file này thì gate QA được quyền FAIL dù mọi case CLI xanh.
+      # Bằng chứng 20–30s sinh TỪ IMAGE: 2 WAV cùng một câu voiceover demo +
+      # wall/RTF/peak RSS, đo trong container, không mạng.
       - name: TTS evidence — 20–30s WAVs from the image, no network
+        if: matrix.variant == 'editor'
         shell: bash
         run: |
           mkdir -p tts-evidence
           chmod 777 tts-evidence
           docker run --rm --network none --entrypoint sh -v "$PWD/tts-evidence:/out" \
-            pi-runner:contract /usr/local/lib/pi-runner/tests/tts_image_evidence.sh
+            "$IMAGE" /usr/local/lib/pi-runner/tests/tts_image_evidence.sh
           ls -l tts-evidence
 
       - name: Upload TTS evidence (WAV + metrics + model sizes)
+        if: matrix.variant == 'editor'
         uses: actions/upload-artifact@v4
         with:
-          name: tts-evidence
+          name: tts-evidence-${{ matrix.variant }}
           path: tts-evidence
           if-no-files-found: error
 
-      # Dung lượng: đo, không đoán (HYP-165 D3). Số này là số thật của image
-      # vừa build, và Installed-Size của đúng các package ffmpeg kéo theo.
-      - name: Measure image size and ffmpeg footprint
+      # ── Dung lượng: ĐO, không đoán (HYP-448 artifact). Script là nguồn số duy
+      # nhất cho cả 3 variant; ngưỡng ở đây chỉ IN (echo, không gate) theo HYP-456
+      # AC5 — reviewer đọc số, không phải CI tự chốt ngân sách đã được duyệt.
+      - name: Size report — đo unpacked + compressed của ${{ matrix.variant }}
         shell: bash
         run: |
-          docker image inspect --format 'pi-runner:contract size = {{.Size}} bytes' pi-runner:contract
-          docker image inspect --format 'node:22-bookworm-slim size = {{.Size}} bytes' node:22-bookworm-slim
-          docker run --rm --entrypoint sh pi-runner:contract -c "ffmpeg -version | head -1; ffprobe -version | head -1"
-          docker run --rm --entrypoint sh pi-runner:contract -c \
-            "dpkg-query -W -f='\${Installed-Size} \${Package}\n' ffmpeg 'libav*' 'libsw*' 'libpostproc*' | sort -k2"
-          docker run --rm --entrypoint sh pi-runner:contract -c \
-            "du -sh /usr/local/lib/pi-runner/tts; du -sh /usr/local/lib/pi-runner/tts/models/*; du -sh /usr/lib/python3/dist-packages"
-          # HYP-332: chi phí thật của toolchain Rust (không strip — strip
-          # librustc_driver làm rustc/clippy segfault, đã thử và loại).
-          docker run --rm --entrypoint sh pi-runner:contract -c \
-            "du -sh /usr/local/lib/rust /usr/local/lib/rust/lib /usr/local/lib/rust/bin; \
-             du -sh /usr/local/lib/rust/lib/rustlib/*/lib 2>/dev/null | tail -2; \
-             dpkg-query -W -f='\${Installed-Size} \${Package}\n' gdb | sort -k2"
-
-      # HYP-426: chi phí thật của Playwright + Chromium (đo, không đoán — cùng
-      # nguyên tắc với ffmpeg/Rust ở trên). In ra để theo dõi; chưa có ngưỡng
-      # budget riêng cho đường dẫn này.
-      - name: Measure Playwright footprint
-        shell: bash
-        run: |
-          docker run --rm --entrypoint sh pi-runner:contract -c \
-            "playwright --version; du -sh /usr/local/lib/pi-runner/playwright-browsers; \
-             du -sh /usr/local/lib/node_modules; \
-             du -sh /usr/local/lib/pi-runner/playwright-browsers/* 2>/dev/null"
+          set -euo pipefail
+          case "$VARIANT" in
+            orchestrator) LIMIT_MIB=1500 ;;
+            engineer)     LIMIT_MIB=2600 ;;
+            editor)       LIMIT_MIB=2650 ;;
+          esac
+          bash runners/pi/tests/image_size_report.sh --image "$IMAGE" | tee size-report.txt
+          measured=$(sed -n 's/^TỔNG unpacked của image = \([0-9]*\) MiB$/\1/p' size-report.txt | head -n1)
+          compressed=$(sed -n 's/^.* size = \([0-9]*\) bytes = \([0-9]*\) MiB compressed$/\2/p' size-report.txt | head -n1)
+          if [ -z "$measured" ]; then
+            echo "::error::không đọc được TỔNG unpacked từ image_size_report.sh" >&2
+            exit 1
+          fi
+          echo "SIZE $VARIANT: unpacked=${measured} MiB (ngưỡng ${LIMIT_MIB}) compressed=${compressed:-?} MiB"
+          if [ "$measured" -gt "$LIMIT_MIB" ]; then
+            echo "::notice title=Size vượt ngưỡng::$VARIANT = ${measured} MiB > ${LIMIT_MIB} MiB (HYP-456 AC2) — cần CTO/reviewer quyết, CI không chặn."
+          else
+            echo "::notice title=Size trong ngưỡng::$VARIANT = ${measured} MiB ≤ ${LIMIT_MIB} MiB (HYP-456 AC2)."
+          fi
 
       # HYP-335 việc 1: GATE, không chỉ in. `du -sm` = MiB, đo TRONG image,
-      # chỉ đường dẫn /usr/local/lib/rust. Toàn image (số ở step trên) vẫn được
-      # in để theo dõi nhưng KHÔNG có ngưỡng: chưa ai chốt budget cho toàn image
-      # và bịa một con số sẽ chỉ tạo độ chính xác giả. Hệ quả đã biết: `gdb`
-      # (+11.6 MiB) nằm ngoài đường dẫn này nên không được gate.
+      # chỉ đường dẫn /usr/local/lib/rust. Toàn image vẫn được in ở step trên để
+      # theo dõi nhưng KHÔNG có ngưỡng gate (ngân sách toàn image do HYP-456 chốt
+      # và được review bằng số, không bằng một con số bịa trong CI).
       - name: Rust size budget — /usr/local/lib/rust không vượt ${{ env.RUST_LIBRUST_BUDGET_MB }} MiB
+        if: matrix.variant == 'engineer'
         shell: bash
         run: |
-          measured_mib=$(docker run --rm --entrypoint sh pi-runner:contract \
+          measured_mib=$(docker run --rm --entrypoint sh "$IMAGE" \
             -c 'du -sm /usr/local/lib/rust | cut -f1')
           echo "đo được: /usr/local/lib/rust = ${measured_mib} MiB (nguồn số: env RUST_LIBRUST_BUDGET_MB)"
           bash runners/pi/tests/rust_size_budget.sh "$measured_mib" "$RUST_LIBRUST_BUDGET_MB"
 
+      # Negative control của chính bộ test variant: base image KHÔNG có tool nào
+      # của variant, nên các control ở trên phải fail ở đó. Chạy ở MỘT leg thôi
+      # (orchestrator) cho đỡ tốn thời gian — giá trị của nó không phụ thuộc variant.
+      - name: Control — contracts phải fail trên base image
+        if: matrix.variant == 'orchestrator'
+        shell: bash
+        run: |
+          set -euo pipefail
+          BASE=$(sed -n 's/^FROM \([^ ]*\).*/\1/p' runners/pi/Dockerfile | head -n 1)
+          docker pull "$BASE"
+          bash runners/pi/tests/media_toolchain_test.sh "$BASE" --expect-missing
+          bash runners/pi/tests/playwright_toolchain_test.sh "$BASE" --expect-missing
+          bash runners/pi/tests/rust_toolchain_test.sh "$BASE" --expect-missing
+
+  # HYP-456: MỘT commit ⇒ BA image (orchestrator/engineer/editor), cùng matrix 2
+  # arch, cùng cache. Tag theo variant: `<variant>`, `<variant>-sha-<12 ký tự>`, và
+  # `<variant>-<tag>` khi release.
+  #
+  # KHÔNG publish `latest`/`main` nữa: ba variant cùng tồn tại nên "latest" không
+  # còn một nghĩa. Pod nào đang chạy `pi:latest` giữ nguyên digest cũ cho tới khi
+  # HYP-457 pin variant + digest trong deploy/k8s — đó là lý do cố ý, không phải
+  # bỏ sót: đổi tool trong pod production phải là một hành động có chủ ý.
   build:
-    name: Build and push
-    # Gate thật: cả hai contract chưa PASS thì không build/push image nào.
-    # `image-contract` tự build local trong job của nó, không phụ thuộc `build`
-    # ⇒ không có vòng tròn. Đổi lại: publish phải chờ thêm ~3 phút build amd64.
+    name: Build and push — ${{ matrix.variant }}
     needs: [entrypoint-contract, image-contract]
-    # pull_request chỉ chạy gate (entrypoint-contract, image-contract); publish
-    # vẫn chỉ xảy ra khi push main / tag v* / dispatch — giữ nguyên ngữ nghĩa cũ.
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     # HYP-345 Việc 1: 30 → 50 phút, có cơ sở ĐO ĐƯỢC trên run 47075892229 (head
     # 4ad522e, cold build 0 layer CACHED): job start 09:31:21 → image push XONG
-    # 10:01:12 = 29.86 min, còn ~1.5 min export cache nữa thì bị cancel ở trần
-    # 30m (10:01:21). Layer arm64 dưới QEMU là critical path (tổng 1598s / 26.6 min
-    # so với amd64 287s / 4.8 min). Vì run bị cancel ĐÚNG LÚC ghi cache export,
-    # index cache không được cập nhật ⇒ 31 blob vừa ghi thành mồ côi, cache mất
-    # trắng và lần sau lại cold. Nâng trần để lần cold đầu tiên chạy HẾT và export
-    # cache thành công; các lần publish main sau đó về 11–18 min (3 lần gần nhất:
-    # 16m43s, 18m41s, 11m43s) vì cache đã có.
+    # 10:01:12 = 29.86 min, layer arm64 dưới QEMU là critical path (1598s vs
+    # 287s amd64). Vì run bị cancel ĐÚNG LÚC ghi cache export, index cache không
+    # được cập nhật ⇒ blob mồ côi, cache mất trắng. Ba variant chia sẻ cache layer
+    # `base` nên tổng thời gian tăng ít hơn 3×.
     timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [orchestrator, engineer, editor]
     outputs:
       digest: ${{ steps.build.outputs.digest }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Resolve image name
-        shell: bash
-        run: echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/multica-agent-runner/pi" >> "$GITHUB_ENV"
-
-      - name: Resolve platforms
+      - name: Resolve image name and platforms
         shell: bash
         env:
           REQUESTED_PLATFORMS: ${{ inputs.platforms }}
-        run: echo "PLATFORMS=${REQUESTED_PLATFORMS:-linux/amd64,linux/arm64}" >> "$GITHUB_ENV"
+        run: |
+          REG="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/multica-agent-runner/pi"
+          echo "IMAGE=$REG" >> "$GITHUB_ENV"
+          echo "PLATFORMS=${REQUESTED_PLATFORMS:-linux/amd64,linux/arm64}" >> "$GITHUB_ENV"
 
-      - name: Docker metadata
-        id: meta
-        uses: docker/metadata-action@v5
-        with:
-          images: ${{ env.IMAGE }}
-          # Release tags must not move "latest"; only main does that (see tags).
-          flavor: |
-            latest=false
-          labels: |
-            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
-            org.opencontainers.image.title=multica pi-runner
-            org.opencontainers.image.description=multica CLI + pi coding agent runner
-          tags: |
-            type=semver,pattern=v{{version}}
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=ref,event=branch,enable=${{ github.event_name == 'push' }}
-            type=raw,value=main,enable=${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' }}
-            type=raw,value=latest,enable={{is_default_branch}}
-            type=sha,prefix=sha-,format=short
+      - name: Tags for ${{ matrix.variant }}
+        id: tags
+        shell: bash
+        env:
+          VARIANT: ${{ matrix.variant }}
+        run: |
+          set -euo pipefail
+          SHORT_SHA=$(git rev-parse --short=12 HEAD)
+          {
+            echo "tags<<TAGS_EOF"
+            echo "$IMAGE:$VARIANT"
+            echo "$IMAGE:$VARIANT-sha-$SHORT_SHA"
+            # Release (tag v*): thêm tag theo version, vd. engineer-v1.4.0 — không
+            # di chuyển `latest` (xem ghi chú ở đầu job `build`).
+            if [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
+              echo "$IMAGE:$VARIANT-${GITHUB_REF_NAME}"
+            fi
+            echo "TAGS_EOF"
+          } >> "$GITHUB_OUTPUT"
+          echo "tags:"; sed -n '/^tags<</,/^TAGS_EOF$/p' "$GITHUB_OUTPUT"
 
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v3
@@ -372,35 +365,39 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build and push
+      - name: Build and push (${{ matrix.variant }})
         id: build
         uses: docker/build-push-action@v6
         with:
           context: runners/pi
           file: runners/pi/Dockerfile
+          target: ${{ matrix.variant }}
           platforms: ${{ env.PLATFORMS }}
           push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
+          tags: ${{ steps.tags.outputs.tags }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.title=multica pi-runner (${{ matrix.variant }})
+            org.opencontainers.image.description=multica CLI + pi coding agent runner — variant ${{ matrix.variant }}
+            org.opencontainers.image.variant=${{ matrix.variant }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
           provenance: false
           sbom: false
 
-  # HYP-345 Việc 2: `verify` chỉ có nghĩa khi `build` THẬT SỰ trả digest. Trước
-  # đây điều kiện chỉ là `!= pull_request`, nên khi `build` bị cancel (chạm trần
-  # timeout) output `digest` rỗng ⇒ `verify` bị SKIPPED trong im lặng và image đã
-  # publish vẫn không được smoke test — đúng run 47075892229: `latest`/`main` trỏ
-  # vào image chưa qua `verify` mà run chỉ hiện "cancelled" mơ hồ.
+  # HYP-345 Việc 2: `verify` chỉ có nghĩa khi `build` THẬT SỰ trả digest. Mỗi
+  # variant×platform là một leg; image lấy theo tag `-sha-<12>` (bất biến theo
+  # commit) rồi resolve digest để bằng chứng gắn với digest, không với tag động.
   verify:
-    name: Verify runtime contract (${{ matrix.platform }})
+    name: Verify runtime contract (${{ matrix.variant }} / ${{ matrix.platform }})
     needs: build
-    if: github.event_name != 'pull_request' && needs.build.outputs.digest != ''
+    if: github.event_name != 'pull_request' && needs.build.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
+        variant: [orchestrator, engineer, editor]
         platform: [linux/amd64, linux/arm64]
     steps:
       - name: Checkout
@@ -417,9 +414,18 @@ jobs:
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v3
 
-      - name: Resolve image name
+      - name: Resolve image ref + digest
         shell: bash
-        run: echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/multica-agent-runner/pi" >> "$GITHUB_ENV"
+        env:
+          VARIANT: ${{ matrix.variant }}
+        run: |
+          set -euo pipefail
+          REG="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/multica-agent-runner/pi"
+          SHORT_SHA=$(git rev-parse --short=12 HEAD)
+          REF="$REG:$VARIANT-sha-$SHORT_SHA"
+          echo "IMAGE_REF=$REF" >> "$GITHUB_ENV"
+          # Digest của manifest list cho đúng platform đã build — pin cho k8s.
+          echo "IMAGE_DIGEST=$(docker buildx imagetools inspect "$REF" --format '{{json .Manifest}}' | jq -r '.digest')" >> "$GITHUB_ENV"
 
       - name: Log in to GHCR
         uses: docker/login-action@v3
@@ -431,10 +437,9 @@ jobs:
       - name: pi must resolve with uid 1000 and no usable HOME
         shell: bash
         run: |
-          IMAGE="${{ env.IMAGE }}@${{ needs.build.outputs.digest }}"
           docker run --rm --platform "${{ matrix.platform }}" \
             --user 1000:1000 -e HOME=/nonexistent \
-            --entrypoint sh "$IMAGE" -ec '
+            --entrypoint sh "$IMAGE_REF" -ec '
               test "$(id -u)" = 1000
               command -v pi >/dev/null
               command -v pi-bolt >/dev/null
@@ -450,10 +455,9 @@ jobs:
       - name: pi must write $HOME/.pi as uid 1000 with real HOME
         shell: bash
         run: |
-          IMAGE="${{ env.IMAGE }}@${{ needs.build.outputs.digest }}"
           docker run --rm --platform "${{ matrix.platform }}" \
             --user 1000:1000 -e HOME=/home/agent \
-            --entrypoint sh "$IMAGE" -ec '
+            --entrypoint sh "$IMAGE_REF" -ec '
               test "$(id -u)" = 1000
               test -d "$HOME"
               # Any pre-existing ~/.pi must already belong to uid 1000.
@@ -473,27 +477,43 @@ jobs:
               pi --version | grep -F "Pi-Bolt"
             '
 
+      - name: Variant identity — RUNNER_VARIANT khớp tag, tool bị cấm vẫn fail-closed
+        shell: bash
+        env:
+          VARIANT: ${{ matrix.variant }}
+        run: |
+          set -euo pipefail
+          docker run --rm --platform "${{ matrix.platform }}" --user 1000:1000 \
+            -e HOME=/home/agent --entrypoint sh "$IMAGE_REF" -ec "
+              got=\$(sed -n 's/^variant=//p' /usr/local/lib/pi-runner/variant.conf)
+              test \"\$got\" = '$VARIANT' || { echo \"variant.conf='\$got', tag='$VARIANT'\" >&2; exit 1; }
+              echo \"variant OK: \$got\"
+              for t in \$(sed -n 's/^guarded=//p' /usr/local/lib/pi-runner/variant.conf); do
+                test \"\$(command -v \$t)\" = \"/usr/local/lib/pi-runner/variant-guard.d/\$t\" || {
+                  echo \"\$t không resolve vào variant-guard\" >&2; exit 1; }
+              done
+              echo 'mọi tool bị cấm đều đi qua variant-guard'
+            "
+
       - name: pi must survive /home/agent being masked
         if: matrix.platform == 'linux/amd64'
         shell: bash
         run: |
-          IMAGE="${{ env.IMAGE }}@${{ needs.build.outputs.digest }}"
           docker run --rm --platform "${{ matrix.platform }}" \
             --user 1000:1000 \
             --mount type=tmpfs,destination=/home/agent \
-            --entrypoint sh "$IMAGE" -ec 'pi --version | grep -F "Pi-Bolt"'
+            --entrypoint sh "$IMAGE_REF" -ec 'pi --version | grep -F "Pi-Bolt"'
+
+      - name: In digest để pin vào deploy/k8s (HYP-457)
+        shell: bash
+        run: echo "${{ matrix.variant }} / ${{ matrix.platform }} digest = $IMAGE_DIGEST"
 
   # HYP-345 Việc 2 — "publish một nửa" không bao giờ được trông giống "xong".
-  # Khi `build` kết thúc mà `digest` rỗng (cancel/timeout/fail) thì image có thể đã
-  # được push dở và `verify` đã bị skip; không có job này thì run chỉ hiện
-  # "cancelled" mà không nói đúng nguyên nhân.
-  #
-  # Bắt buộc là JOB RIÊNG, không phải step cuối của `build`: job bị cancel/timeout
-  # thì không step nào sau nó chạy. `if: always()` để vẫn chạy khi `build` đỏ/bị
-  # cancel, kèm `!= pull_request` để PR (nơi `build` cố ý không chạy) không sinh
-  # đường đỏ thường trực.
+  # HYP-456: giờ có BA image cho một commit, nên "publish một nửa" còn có nghĩa
+  # thứ hai — thiếu một variant. Job này kiểm cả hai: build success và CẢ BA tag
+  # đều có trên registry.
   publish-report:
-    name: Publish report — digest có thật, verify đã chạy
+    name: Publish report — 3 variant có thật, verify đã chạy
     needs: build
     if: always() && github.event_name != 'pull_request'
     runs-on: ubuntu-latest
@@ -503,17 +523,33 @@ jobs:
         shell: bash
         env:
           BUILD_RESULT: ${{ needs.build.result }}
-          DIGEST: ${{ needs.build.outputs.digest }}
         run: |
           set -euo pipefail
           echo "build.result = ${BUILD_RESULT}"
-          echo "build.outputs.digest = '${DIGEST}'"
           if [ "$BUILD_RESULT" != "success" ]; then
-            echo "::error::job build kết thúc với result=${BUILD_RESULT} (cần 'success') ⇒ image có thể đã publish MỘT NỬA và verify đã KHÔNG chạy." >&2
+            echo "::error::job build kết thúc với result=${BUILD_RESULT} (cần 'success') ⇒ có variant chưa publish và verify đã KHÔNG chạy." >&2
             exit 1
           fi
-          if [ -z "$DIGEST" ]; then
-            echo "::error::build success nhưng không trả digest ⇒ image có thể đã publish MỘT NỬA / verify không chạy." >&2
-            exit 1
-          fi
-          echo "OK: build success + digest có giá trị (${DIGEST}) ⇒ verify chạy trên đúng digest này."
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Cả 3 tag phải tồn tại
+        shell: bash
+        run: |
+          set -euo pipefail
+          REG="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/multica-agent-runner/pi"
+          missing=0
+          for v in orchestrator engineer editor; do
+            if docker buildx imagetools inspect "$REG:$v" >/dev/null 2>&1; then
+              echo "OK   $REG:$v"
+            else
+              echo "::error::thiếu tag $REG:$v" >&2
+              missing=$((missing + 1))
+            fi
+          done
+          test "$missing" -eq 0
