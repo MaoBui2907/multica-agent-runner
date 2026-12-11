@@ -421,9 +421,18 @@ RUN set -eux; \
     #  * có thư mục headless shell và binary của nó chạy được;
     #  * KHÔNG có build headed (`chromium-<build>`); nếu có nghĩa là --only-shell
     #    không có tác dụng và 414 MiB đã quay lại.
-    test -n "$(find "$PLAYWRIGHT_BROWSERS_PATH" -maxdepth 1 -name 'chromium_headless_shell-*' -print -quit)"; \
-    headless_shell=$(find "$PLAYWRIGHT_BROWSERS_PATH" -maxdepth 1 -name 'chromium_headless_shell-*' -print -quit); \
-    test -x "$headless_shell/chrome-linux/headless_shell"; \
+    # KHÔNG hardcode layout bên trong: Playwright 1.65 tải build cft
+    # (`chrome-headless-shell-linux64/chrome-headless-shell`), bản cũ là
+    # `chrome-linux/headless_shell`. Tìm theo TÊN file + bit +x để assert đúng thứ
+    # quyết định: có một executable headless shell chạy được (bài học CI run
+    # 48732100919: assert `chrome-linux/headless_shell` đỏ dù browser tải xong).
+    headless_shell=$(find "$PLAYWRIGHT_BROWSERS_PATH" -maxdepth 3 -type f \
+      \( -name 'chrome-headless-shell' -o -name 'headless_shell' \) -perm -u+x \
+      -print -quit); \
+    # KHÔNG chạy binary ở build time: build arm64 chạy dưới QEMU, và Chrome
+    # thường chết dưới user-mode emulation — assert "file thật + bit x" ở đây,
+    # còn launch thì do job `verify`/`image-contract` làm trên nền native.
+    test -n "$headless_shell"; \
     test -z "$(find "$PLAYWRIGHT_BROWSERS_PATH" -maxdepth 1 -name 'chromium-[0-9]*' -print -quit)"; \
     # uid 1000 phải đọc/traverse được cả browser lẫn node_modules (cài bằng root).
     chmod -R a+rX "$PLAYWRIGHT_BROWSERS_PATH" /usr/local/lib/node_modules; \
@@ -531,9 +540,13 @@ RUN set -eux; \
     rm -rf /var/lib/apt/lists/*; \
     test -d "$PLAYWRIGHT_BROWSERS_PATH"; \
     ls -1 "$PLAYWRIGHT_BROWSERS_PATH"; \
-    headless_shell=$(find "$PLAYWRIGHT_BROWSERS_PATH" -maxdepth 1 -name 'chromium_headless_shell-*' -print -quit); \
+    headless_shell=$(find "$PLAYWRIGHT_BROWSERS_PATH" -maxdepth 3 -type f \
+      \( -name 'chrome-headless-shell' -o -name 'headless_shell' \) -perm -u+x \
+      -print -quit); \
+    # KHÔNG chạy binary ở build time: build arm64 chạy dưới QEMU, và Chrome
+    # thường chết dưới user-mode emulation — assert "file thật + bit x" ở đây,
+    # còn launch thì do job `verify`/`image-contract` làm trên nền native.
     test -n "$headless_shell"; \
-    test -x "$headless_shell/chrome-linux/headless_shell"; \
     test -z "$(find "$PLAYWRIGHT_BROWSERS_PATH" -maxdepth 1 -name 'chromium-[0-9]*' -print -quit)"; \
     chmod -R a+rX "$PLAYWRIGHT_BROWSERS_PATH" /usr/local/lib/node_modules; \
     test ! -e /home/agent/.cache/ms-playwright; \

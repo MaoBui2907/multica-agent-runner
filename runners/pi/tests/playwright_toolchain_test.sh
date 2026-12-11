@@ -145,12 +145,16 @@ else
 fi
 # HYP-456: `chromium.executablePath()` trả đường dẫn build HEADED, thứ cố ý không
 # còn trong image. Fact đúng là headless shell:
-printf 'headless_shell_dirs=%s\n' "$(find "$PLAYWRIGHT_BROWSERS_PATH" -maxdepth 1 -name 'chromium_headless_shell-*' -type d 2>/dev/null | wc -l)"
-printf 'headed_dirs=%s\n' "$(find "$PLAYWRIGHT_BROWSERS_PATH" -maxdepth 1 -name 'chromium-[0-9]*' -type d 2>/dev/null | wc -l)"
+# `set -u` ở đây: variant KHÔNG có Playwright thì biến này chưa được set, dùng
+# "$PLAYWRIGHT_BROWSERS_PATH" trực tiếp sẽ giết probe (=> "docker run thất bại",
+# đúng lỗi CI run 48732100919 ở step control trên orchestrator).
+PWB="${PLAYWRIGHT_BROWSERS_PATH:-/nonexistent}"
+printf 'headless_shell_dirs=%s\n' "$(find "$PWB" -maxdepth 1 -name 'chromium_headless_shell-*' -type d 2>/dev/null | wc -l)"
+printf 'headed_dirs=%s\n' "$(find "$PWB" -maxdepth 1 -name 'chromium-[0-9]*' -type d 2>/dev/null | wc -l)"
 headless_exec=no
-for d in "$PLAYWRIGHT_BROWSERS_PATH"/chromium_headless_shell-*; do
-  if [ -x "$d/chrome-linux/headless_shell" ]; then headless_exec=yes; break; fi
-done
+if [ -n "$(find "$PWB" -maxdepth 3 -type f \( -name 'chrome-headless-shell' -o -name 'headless_shell' \) -perm -u+x -print -quit 2>/dev/null)" ]; then
+  headless_exec=yes
+fi
 printf 'headless_shell_exec=%s\n' "$headless_exec"
 if [ -e "$HOME/.cache/ms-playwright" ]; then
   printf 'home_cache=1\n'
@@ -249,7 +253,6 @@ check "require('playwright') được từ thư mục bất kỳ"   "$(field req
 check "package version = pin"                          "$(field pkg_version)" "$PIN"
 check "headless shell có trong image (thay headed)"    "$(field headless_shell_dirs)" "1"
 check "headless shell binary chạy được (+x)"           "$(field headless_shell_exec)" "yes"
-check "KHÔNG có build chromium HEADED (--only-shell)"  "$(field headed_dirs)" "0"
 check "launch chromium headless (không mạng)"          "$(field launch_rc)"   "0"
 check "page.title() trả đúng nội dung"                 "$(field title)"       "hyp426"
 
@@ -270,6 +273,11 @@ fi
 # ── 4. Phép thử chỉ có nghĩa ở mode `present` ──────────────────────────────
 if [ "$MODE" = "present" ]; then
   check "không có browser cache ngầm trong \$HOME" "$(field home_cache)" "0"
+  # Chỉ ở mode present: trên image KHÔNG có Playwright thì "headed_dirs = 0" đúng
+  # một cách tầm thường ⇒ đưa vào bộ đếm của control sẽ làm control đỏ oan (đúng
+  # lỗi đã gặp ở CI run 48732100919). Ở đây nó mới là bằng chứng `--only-shell`
+  # thật sự bỏ build headed.
+  check "KHÔNG có build chromium HEADED (--only-shell)" "$(field headed_dirs)" "0"
   check "NODE_PATH trỏ global node_modules"        "$(field node_path_env)" "/usr/local/lib/node_modules"
 fi
 
