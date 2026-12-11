@@ -423,20 +423,36 @@ jobs:
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v3
 
-      - name: Resolve image ref + digest
+      - name: Resolve image ref + digest + platforms có trong manifest
+        id: resolve
         shell: bash
         env:
           VARIANT: ${{ matrix.variant }}
+          PLATFORM: ${{ matrix.platform }}
         run: |
           set -euo pipefail
           REG="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/multica-agent-runner/pi"
           SHORT_SHA=$(git rev-parse --short=12 HEAD)
           REF="$REG:$VARIANT-sha-$SHORT_SHA"
           echo "IMAGE_REF=$REF" >> "$GITHUB_ENV"
-          # Digest của manifest list cho đúng platform đã build — pin cho k8s.
-          echo "IMAGE_DIGEST=$(docker buildx imagetools inspect "$REF" --format '{{json .Manifest}}' | jq -r '.digest')" >> "$GITHUB_ENV"
+          MANIFEST=$(docker buildx imagetools inspect "$REF" --format '{{json .Manifest}}')
+          # Digest của manifest list — pin cho k8s (HYP-457).
+          echo "IMAGE_DIGEST=$(jq -r '.digest' <<<"$MANIFEST")" >> "$GITHUB_ENV"
+          # Chỉ verify platform CÓ trong manifest. `workflow_dispatch` cho chọn
+          # platform (mặc định cả 2), nên một lần build amd64-only sẽ làm leg arm64
+          # đỏ vì "image does not provide the specified platform" — lỗi của
+          # người chạy, không phải của image. Nói ra, không im lặng.
+          HAVE=$(jq -r '.manifests[].platform | "{{.os}}/{{.architecture}}"' <<<"$MANIFEST" | sort -u | paste -sd, -)
+          echo "manifest platforms: $HAVE"
+          if grep -qx "$PLATFORM" <<<"$(tr ',' '\n' <<<"$HAVE")"; then
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "::notice title=Không có $PLATFORM trong manifest::$VARIANT chỉ build: $HAVE — bỏ leg này (không phải lỗi image)."
+          fi
 
       - name: Log in to GHCR
+        if: steps.resolve.outputs.skip != 'true'
         uses: docker/login-action@v3
         with:
           registry: ghcr.io
@@ -444,6 +460,7 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: pi must resolve with uid 1000 and no usable HOME
+        if: steps.resolve.outputs.skip != 'true'
         shell: bash
         run: |
           docker run --rm --platform "${{ matrix.platform }}" \
@@ -462,6 +479,7 @@ jobs:
             '
 
       - name: pi must write $HOME/.pi as uid 1000 with real HOME
+        if: steps.resolve.outputs.skip != 'true'
         shell: bash
         run: |
           docker run --rm --platform "${{ matrix.platform }}" \
@@ -487,6 +505,7 @@ jobs:
             '
 
       - name: Variant identity — RUNNER_VARIANT khớp tag, tool bị cấm vẫn fail-closed
+        if: steps.resolve.outputs.skip != 'true'
         shell: bash
         env:
           VARIANT: ${{ matrix.variant }}
@@ -505,7 +524,7 @@ jobs:
             "
 
       - name: pi must survive /home/agent being masked
-        if: matrix.platform == 'linux/amd64'
+        if: matrix.platform == 'linux/amd64' && steps.resolve.outputs.skip != 'true'
         shell: bash
         run: |
           docker run --rm --platform "${{ matrix.platform }}" \
@@ -514,6 +533,7 @@ jobs:
             --entrypoint sh "$IMAGE_REF" -ec 'pi --version | grep -F "Pi-Bolt"'
 
       - name: In digest để pin vào deploy/k8s (HYP-457)
+        if: steps.resolve.outputs.skip != 'true'
         shell: bash
         run: echo "${{ matrix.variant }} / ${{ matrix.platform }} digest = $IMAGE_DIGEST"
 
