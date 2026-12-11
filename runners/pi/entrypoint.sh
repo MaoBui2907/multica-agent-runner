@@ -4,6 +4,55 @@ set -euo pipefail
 log() { echo "[entrypoint] $*"; }
 die() { echo "[entrypoint] FATAL: $*" >&2; exit 1; }
 
+# ── 0. Runner variant: kiểm TRƯỚC mọi thứ khác (HYP-456) ─────
+# Image được build thành 3 variant (orchestrator / engineer / editor) từ một
+# Dockerfile. Mỗi variant ghi /usr/local/lib/pi-runner/variant.conf: tên variant,
+# tool BẮT BUỘC phải có, tool bị CẤM (đã thay bằng variant-guard ⇒ gọi vào là
+# exit 127 kèm tên tool + tên variant). Nguyên tắc của HYP-456: "gặp vấn đề thì
+# sửa sau" chỉ an toàn khi lỗi ỒN ÀO — nên ở đây thiếu tool là CHẾT ngay, không
+# phải để agent chạy nửa vời rồi trả lời sai.
+#
+# Ví dụ sai lầm mà block này chặn: pod pin nhầm digest (image engineer) cho agent
+# editor ⇒ không có tts; hoặc image orchestrator được gắn tag engineer ⇒ agent
+# tưởng có cargo. Cả hai đều thoát ngay với tên tool + tên variant.
+RUNNER_VARIANT_CONF="${RUNNER_VARIANT_CONF:-/usr/local/lib/pi-runner/variant.conf}"
+conf_get() { sed -n "s/^$1=//p" "$RUNNER_VARIANT_CONF" 2>/dev/null | head -n 1; }
+
+[ -r "$RUNNER_VARIANT_CONF" ] \
+  || die "không đọc được $RUNNER_VARIANT_CONF — image không phải build từ runners/pi/Dockerfile (HYP-456); không đoán variant, không chạy tiếp"
+image_variant=$(conf_get variant)
+[ -n "$image_variant" ] \
+  || die "$RUNNER_VARIANT_CONF thiếu dòng 'variant=' — image hỏng"
+RUNNER_VARIANT="${RUNNER_VARIANT:-$image_variant}"
+case "$RUNNER_VARIANT" in
+  orchestrator|engineer|editor) ;;
+  *) die "RUNNER_VARIANT='$RUNNER_VARIANT' không hợp lệ (chỉ orchestrator|engineer|editor)" ;;
+esac
+[ "$RUNNER_VARIANT" = "$image_variant" ] \
+  || die "RUNNER_VARIANT=$RUNNER_VARIANT nhưng image này là variant '$image_variant' — deploy pin sai image cho agent; sửa image trong deploy/k8s, không sửa env"
+
+required_tools=$(conf_get required)
+[ -n "$required_tools" ] \
+  || die "$RUNNER_VARIANT_CONF thiếu dòng 'required=' — image hỏng (không biết variant này cần tool gì)"
+
+# In variant NGAY, trước cả tiền kiểm: log khởi động phải tự nói pod đang chạy
+# image nào, kể cả khi lần start này chết vì thiếu tool.
+log "RUNNER_VARIANT=$RUNNER_VARIANT"
+log "variant_conf    = $RUNNER_VARIANT_CONF (required: $(printf '%s' "$required_tools" | wc -w) tool, guarded: $(conf_get guarded | wc -w))"
+
+variant_missing=""
+for variant_tool in $required_tools; do
+  command -v "$variant_tool" >/dev/null 2>&1 || variant_missing="$variant_missing $variant_tool"
+done
+if [ -n "$variant_missing" ]; then
+  log "PATH=$PATH"
+  log "id=$(id 2>/dev/null || echo unknown)"
+  for variant_tool in $variant_missing; do
+    log "  thiếu: $variant_tool (command -v trả rỗng)"
+  done
+  die "RUNNER_VARIANT=$RUNNER_VARIANT thiếu tool bắt buộc:$variant_missing — image variant này build sai hoặc bị tag/digest nhầm; sửa image, đừng bỏ qua"
+fi
+
 # ── 0a. Env file (HYP-108) ──────────────────────────────────
 # Một file KEY=value mount từ Secret, source lúc container start — giống systemd
 # `EnvironmentFile=`. Phải nằm TRƯỚC check MULTICA_SERVER_URL để biến đó cũng có
@@ -63,7 +112,14 @@ log "pi-bolt=$(pi-bolt --version 2>/dev/null || echo MISSING) path=$(command -v 
 # HYP-426: Playwright + Chromium nằm sẵn trong image. Chỉ để QUAN SÁT (fail-soft,
 # không die): một pod chạy image cũ sẽ in MISSING và người vận hành biết ngay vì
 # sao task phải tự cài browser, thay vì đoán.
-log "playwright=$(playwright --version 2>/dev/null || echo MISSING) path=$(command -v playwright 2>/dev/null || echo MISSING)"
+# HYP-456: variant không có Playwright thì nói thẳng "absent", KHÔNG gọi vào guard
+# (log sẽ vừa MISSING vừa FATAL của guard, đọc như hai lỗi khác nhau).
+case " $required_tools " in
+  *" playwright "*)
+    log "playwright=$(playwright --version 2>/dev/null || echo MISSING) path=$(command -v playwright 2>/dev/null || echo MISSING)" ;;
+  *)
+    log "playwright=absent (RUNNER_VARIANT=$RUNNER_VARIANT cố ý không có — task cần browser phải chọn variant engineer|editor)" ;;
+esac
 
 # On failure print enough context to diagnose without another round-trip:
 # PATH, identity and where `pi` actually resolves to.

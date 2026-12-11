@@ -10,4 +10,10 @@ case ":${PATH}:" in
   *:/usr/local/lib/pi-runner/gate-bin:*) ;;
   *) PATH="/usr/local/lib/pi-runner/gate-bin:${PATH}" ;;
 esac
+# HYP-456: login shell cũng không được đánh rơi variant-guard.d. Append ở CUỐI
+# PATH: tool thật (nếu có) phải thắng; guard chỉ trả lời khi tool không tồn tại.
+case ":${PATH}:" in
+  *:/usr/local/lib/pi-runner/variant-guard.d:*) ;;
+  *) PATH="${PATH}:/usr/local/lib/pi-runner/variant-guard.d" ;;
+esac
 export PATH
