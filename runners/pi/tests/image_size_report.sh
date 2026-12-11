@@ -67,9 +67,22 @@ echo "== layer lớn nhất (docker history)"
   | head -n 15 \
   | sed 's/\t/  /g'
 
-echo
-echo "== du theo đường dẫn tốn chỗ (đo TRONG image, uid 1000 đọc được)"
 RUNDIR() { "$ENGINE" run --rm --entrypoint sh "$IMAGE" -c "$1"; }
+
+echo
+echo "== TỔNG unpacked của image (du -sm / trong container, đã loại runtime)"
+# Đây mới là "image nặng bao nhiêu trên đĩa". Các mục bên dưới chỉ là các khối
+# lớn nhất (ngân sách cắt được), KHÔNG phải tổng image — thiếu base rootfs,
+# /usr/lib (lib apt), /usr/bin, /usr/share… Mẫu số đúng cho mọi % là số này.
+UNPACKED="$(RUNDIR 'du -sm --exclude=/proc --exclude=/sys --exclude=/dev \
+     --exclude=/tmp --exclude=/run --exclude=/home/agent / 2>/dev/null | cut -f1')"
+case "$UNPACKED" in
+  ''|*[!0-9]*) echo "FAIL: không đo được tổng unpacked (du -sm / trả '$UNPACKED')" >&2; exit 1 ;;
+esac
+echo "TỔNG unpacked của image = ${UNPACKED} MiB"
+
+echo
+echo "== các khối lớn nhất (ngân sách cắt được — KHÔNG phải tổng image)"
 RUNDIR '
   sum=0
   # Chỉ liệt kê ở đây những đường dẫn KHÔNG lồng nhau: /usr/local/lib/rust/lib
@@ -81,11 +94,7 @@ RUNDIR '
     v=$(du -sm "$p" | cut -f1); sum=$((sum + v))
     printf "%6d MiB  %s\n" "$v" "$p"
   done
-  printf "%6d MiB  TỔNG unpacked (các đường dẫn trên, không lồng nhau)\n" "$sum"
-  # Số trên là tổng TRÊN ĐĨA của các khối lớn nhất, tức mẫu số đúng khi so sánh
-  # phương án cắt bớt (các phương án cũng được đo bằng du). Nó KHÔNG bằng
-  # `inspect .Size` ở trên: `.Size` là size đã nén. Đừng chia MiB unpacked cho
-  # tổng compressed.
+  printf "%6d MiB  TỔNG các khối trên (ngân sách cắt được, không phải tổng image)\n" "$sum"
 ' || { echo "FAIL: du trong image lỗi" >&2; exit 1; }
 
 echo
@@ -93,7 +102,9 @@ echo "== chromium: bản đầy đủ vs headless-only (chọn cái nào cũng l
 # Playwright cài 2 build: `chromium-*` (headed) và `chromium_headless_shell-*`
 # (headless). Runner chỉ chạy headless thì `playwright install --only-shell`
 # bỏ được build headed — in ra để biết chính xác bỏ được bao nhiêu MiB.
-RUNDIR 'du -sm "$PLAYWRIGHT_BROWSERS_PATH"/* 2>/dev/null | awk "{printf \"%6d MiB  %s\\n\", \$1, \$2}"' \
+# Guard: thiếu ENV thì `du "$VAR"/*` thành `du /*` và in số rác trông như thật.
+RUNDIR '[ -n "$PLAYWRIGHT_BROWSERS_PATH" ] || { echo "FAIL: thiếu ENV PLAYWRIGHT_BROWSERS_PATH" >&2; exit 1; }
+        du -sm "$PLAYWRIGHT_BROWSERS_PATH"/* 2>/dev/null | awk "{printf \"%6d MiB  %s\\n\", \$1, \$2}"' \
   || { echo "FAIL: không đo được playwright-browsers" >&2; exit 1; }
 
 echo
