@@ -442,7 +442,10 @@ jobs:
           # platform (mặc định cả 2), nên một lần build amd64-only sẽ làm leg arm64
           # đỏ vì "image does not provide the specified platform" — lỗi của
           # người chạy, không phải của image. Nói ra, không im lặng.
-          HAVE=$(jq -r '.manifests[].platform | "{{.os}}/{{.architecture}}"' <<<"$MANIFEST" | sort -u | paste -sd, -)
+          # jq interpolation (KHÔNG phải cú pháp GitHub `{{ }}`: trong `run:` nó là
+          # chuỗi jq, `{{.os}}` là jq không hợp lệ — đã làm đỏ cả 6 leg verify ở run
+          # 48738881217).
+          HAVE=$(jq -r '.manifests[].platform | "\(.os)/\(.architecture)"' <<<"$MANIFEST" | sort -u | paste -sd, -)
           echo "manifest platforms: $HAVE"
           if grep -qx "$PLATFORM" <<<"$(tr ',' '\n' <<<"$HAVE")"; then
             echo "skip=false" >> "$GITHUB_OUTPUT"
