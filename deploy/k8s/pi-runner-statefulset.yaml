@@ -105,13 +105,23 @@ spec:
       # problem is solved in entrypoint.sh, running as uid 1000 (HYP-320).
       containers:
         - name: pi-runner
-          # Pin sha-<short7> hoặc vX.Y.Z, KHÔNG dùng `latest` (README §5). HYP-345:
-          # `sha-4ad522e` = image publish 10:00:55Z (index sha256:46e0aa59…, đủ
-          # amd64+arm64, RUST_VERSION=1.100.1) và job `image-contract` trên đúng
-          # commit 4ad522e đã PASS. Bằng chứng là "verified theo contract", KHÔNG
-          # phải đã smoke test runtime: `verify` chưa từng chạy trên digest này,
-          # nên tag bất biến để cluster không tự trôi sang bản chưa ai kiểm.
-          image: ghcr.io/maobui2907/multica-agent-runner/pi:sha-4ad522e
+          # HYP-457: variant `engineer`, pin theo DIGEST — KHÔNG dùng tag động
+          # (`engineer` di chuyển mỗi lần push `main`, `latest` không còn nghĩa
+          # vì có 3 variant). Nguồn: tag `engineer-sha-50cee538f6a7` (commit
+          # 50cee53, image publish 2026-12-11T08:19Z, CI run 48760725455 xanh
+          # gồm job `image-contract`), index đa arch amd64+arm64.
+          # Vì sao `engineer` cho object production: runtime đăng ký theo
+          # workspace, không theo loại agent ⇒ pod này nhận cả task CTO/CEO,
+          # engineer, QA, và nó phải build native/Rust/debug được. Variant khác
+          # (map ở `deploy/k8s/README.md` §5): `orchestrator` = chỉ điều phối,
+          # `editor` = media/TTS/ffmpeg. Một pod chỉ chạy được MỘT variant; phục
+          # vụ cả loại media cần workload `editor` riêng (ngoài phạm vi HYP-457).
+          # Đổi variant = đổi đúng dòng digest này. KHÔNG set env RUNNER_VARIANT:
+          # entrypoint FATAL nếu env lệch variant trong image (HYP-456).
+          # Rollback = pin lại digest cũ của image trước HYP-457 (`pi:sha-4ad522e`,
+          # có đủ mọi tool):
+          #   ghcr.io/maobui2907/multica-agent-runner/pi@sha256:46e0aa592a1eaa8eaf96cd3141964909cf6aa0e4ea4d7199e49c4f8b4342df38
+          image: ghcr.io/maobui2907/multica-agent-runner/pi@sha256:e51f882f262b4a8fbf6e33ce069a0af2f1f6932d9ebfb24ac0baa34787263657
           imagePullPolicy: IfNotPresent
           env:
             - name: MULTICA_SERVER_URL

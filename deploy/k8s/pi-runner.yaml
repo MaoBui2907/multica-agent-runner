@@ -49,9 +49,14 @@ spec:
         fsGroup: 1000
       containers:
         - name: pi-runner
-          # HYP-345: pin tag bất biến (README §5) — `sha-4ad522e` verified theo
-          # `image-contract` trên đúng commit đó, chưa smoke test runtime.
-          image: ghcr.io/maobui2907/multica-agent-runner/pi:sha-4ad522e
+          # HYP-457: variant `orchestrator`, pin theo DIGEST (không tag động).
+          # Nguồn: tag `orchestrator-sha-50cee538f6a7` (commit 50cee53, publish
+          # 2026-12-11T10:13Z, CI 48760725455 xanh), index đa arch amd64+arm64.
+          # Deployment đơn lẻ này là runner điều phối bằng tay: không build
+          # native, không Rust, không TTS (variant guard exit 127 kèm tên tool).
+          # Task cần build/Rust/Playwright ⇒ dùng digest `engineer`; media/TTS ⇒
+          # `editor`. Bảng đầy đủ + rollback: `deploy/k8s/README.md` §5.
+          image: ghcr.io/maobui2907/multica-agent-runner/pi@sha256:94ba0e9507c7d55f2cace05b02a0476da067dad7a45fd9f2bef72ea37f7765a1
           imagePullPolicy: IfNotPresent
           env:
             - name: MULTICA_SERVER_URL

@@ -19,6 +19,41 @@ docker run --rm --entrypoint sh pi-runner:local /usr/local/lib/pi-runner/tests/t
 
 Deploying: see [`deploy/k8s/README.md`](deploy/k8s/README.md).
 
+## Runner variants (HYP-455/456/457)
+
+Mỗi image là **một variant** của cùng `runners/pi/Dockerfile` (`--target`). Pod chỉ
+mang khối nó cần; tool của variant khác **không có** và gọi vào sẽ exit 127 kèm tên
+tool + tên variant (fail-closed), không im lặng trả lời sai.
+
+| Khối | `orchestrator` | `engineer` | `editor` |
+| --- | --- | --- | --- |
+| node22, git, jq, rsync, python3 (không pip), sqlite3, procps, file, openssh-client, zip/unzip, tini, pi-bolt, multica CLI | ✅ | ✅ | ✅ |
+| g++, make, pkg-config (build native) | ❌ | ✅ | ❌ |
+| Rust (`rustc`, `cargo`, `clippy`, `rustfmt`; **không** `rust-src`) | ❌ | ✅ | ❌ |
+| Playwright **headless shell** | ❌ | ✅ | ✅ |
+| Chromium **headed** (mọi variant) | ❌ | ❌ | ❌ |
+| TTS (VieNeu vi + Supertonic en) | ❌ | ❌ | ✅ |
+| ffmpeg | ❌ | chỉ bản rút gọn của Playwright (record video) | static build |
+| gdb / `rust-gdb` | ❌ | ✅ | ❌ |
+| Size unpacked / compressed | 662 / 234 MiB | 2144 / 786 MiB | 2360 / 1235 MiB |
+
+Chọn variant theo task:
+
+| Task cần | Variant |
+| --- | --- |
+| Điều phối, review, sửa file, chạy CLI | `orchestrator` |
+| Build/compile native, Rust, test Playwright, debug bằng gdb | `engineer` |
+| TTS, transcode/probe ffmpeg, Playwright headless | `editor` |
+
+⚠️ Task cần **headed Chromium**, **Rust** hay **TTS** phải chạy trên đúng variant:
+headed Chromium không có ở **bất kỳ** variant nào (tiết kiệm 414 MiB/lần), Rust chỉ có
+ở `engineer`, TTS chỉ có ở `editor`. Task media/TTS trên `engineer` sẽ chết ngay với
+`RUNNER_VARIANT=engineer ... thiếu tool bắt buộc`. Một pod = một variant; deployment
+pin variant nào thì xem bảng digest trong `deploy/k8s/README.md` §5.
+
+Tag: `<variant>`, `<variant>-sha-<12>` (release: `<variant>-vX.Y.Z`). Không có
+`latest`/`main` nữa — pin theo digest khi deploy.
+
 ## Rust toolchain
 
 `rustc`, `cargo`, `rustfmt` and `clippy` are installed for uid 1000 — build,
@@ -38,7 +73,7 @@ gdb -batch -ex run -ex bt --args ./target/debug/demo   # frames with file:line
 | Version | pinned `RUST_VERSION` in the Dockerfile (**1.100.1**), dist date `2026-11-27` |
 | Source | official `static.rust-lang.org/dist` tarballs, **not rustup**; each tarball is sha256-verified per arch at build time |
 | Layout | `/usr/local/lib/rust/{bin,lib,…}`, root-owned; agent cannot self-update the toolchain |
-| Components | `rustc` (+`rustdoc`, `rust-gdb`), `rust-std`, `cargo`, `clippy`, `rustfmt`, `rust-src` |
+| Components | `rustc` (+`rustdoc`, `rust-gdb`), `rust-std`, `cargo`, `clippy`, `rustfmt`, `rust-src` (variant `engineer` **bỏ** `rust-src` để tiết kiệm 83 MiB; image monolithic cũ vẫn có) |
 | Not installed | `rust-docs`, `rust-analyzer`, cross targets, `lldb`, `rr` |
 | Gated | `cargo`, `rustc` — both go through `build-gate` like `npm`/`ffmpeg` |
 | Not gated | `rustfmt`, `clippy-driver` (cheap, always spawned inside a cargo slot already) |

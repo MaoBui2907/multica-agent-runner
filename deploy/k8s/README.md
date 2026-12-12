@@ -853,19 +853,82 @@ tokens are rejected.
 ## 5. Image reference and tags
 
 ```
-ghcr.io/maobui2907/multica-agent-runner/pi:<tag>
+ghcr.io/maobui2907/multica-agent-runner/pi:<variant>-<tag>
 ```
+
+Image được build thành **3 variant** từ một `runners/pi/Dockerfile` (HYP-456):
+
+| Variant | Có gì | Không có (gọi vào ⇒ exit 127 kèm tên tool) | Size unpacked / compressed |
+| --- | --- | --- | --- |
+| `orchestrator` | node22, git, jq, rsync, python3, sqlite3, procps, file, openssh-client, zip/unzip, tini, pi-bolt, multica CLI | gcc/g++/make, Rust, Playwright, TTS, ffmpeg, gdb | 662 / 234 MiB |
+| `engineer` | orchestrator + g++/make/pkg-config + Rust (không `rust-src`) + Playwright headless + gdb | TTS, apt ffmpeg (chỉ có ffmpeg rút gọn của Playwright) | 2144 / 786 MiB |
+| `editor` | orchestrator + Playwright headless + TTS (vi+en) + static ffmpeg | Rust, gcc/g++/make, gdb, apt ffmpeg (codec khác bản Debian) | 2360 / 1235 MiB |
+
+Số đo lấy từ CI của HYP-456 (run `48760725455`, head `50cee53`), đo bằng
+`runners/pi/tests/image_size_report.sh` — MiB unpacked / MiB compressed
+(`docker image inspect .Size`). Không ước lượng lại.
+
+### Chọn variant theo loại agent
+
+| Loại agent / việc | Variant | Lý do |
+| --- | --- | --- |
+| Điều phối, PM, review, việc chỉ đọc/sửa file | `orchestrator` | không build native, không cần browser/TTS |
+| Coding: build native, Rust, debug bằng gdb, test Playwright | `engineer` | superset cho task code |
+| Media: TTS, ffmpeg/transcode, Playwright headless | `editor` | có TTS + ffmpeg static |
+
+**Một pod chỉ chạy được một variant** (variant nằm trong image; entrypoint đọc
+`/usr/local/lib/pi-runner/variant.conf`). Runtime đăng ký theo *workspace*, không
+theo loại agent, nên pod production nhận mọi task của workspace: nó đang pin
+`engineer` (superset cho task code). Task TTS/transcode cần variant `editor` ⇒
+phải thêm một workload `editor` riêng (ngoài phạm vi HYP-457). Không set env
+`RUNNER_VARIANT`: entrypoint FATAL khi env lệch variant trong image.
+
+### Tag
 
 | Event | Tags |
 | --- | --- |
-| push `main` | `latest`, `main`, `sha-<short7>` |
-| push tag `vX.Y.Z` | `vX.Y.Z`, `X.Y.Z`, `X.Y`, `sha-<short7>` |
-| `workflow_dispatch` | `sha-<short7>` (`latest`/`main` only when run on `main`) |
+| push `main` | `<variant>`, `<variant>-sha-<12 ký tự>` |
+| push tag `vX.Y.Z` | `<variant>-vX.Y.Z`, `<variant>` |
+| `workflow_dispatch` | `<variant>-sha-<12 ký tự>` |
 
-A release tag never moves `latest`, so a cluster pinned to `latest` cannot jump
-version just because a release was published.
+Không còn `latest`/`main`: ba variant cùng tồn tại nên "latest" không còn một
+nghĩa. Pod còn pin `latest` giữ nguyên digest cũ cho tới khi được pin lại.
 
-Production should pin `sha-<short7>` or `vX.Y.Z`, never `latest`.
+**Workload phải pin theo digest, không theo tag** — tag `<variant>` di chuyển
+mỗi lần push `main`.
+
+### Digest đang pin (HYP-457)
+
+Nguồn: tag `*-sha-50cee538f6a7`, commit `50cee53` (PR #24 đã merge), publish
+2026-12-11, index đa arch `amd64`+`arm64`:
+
+| Variant | Digest |
+| --- | --- |
+| `orchestrator` | `sha256:94ba0e9507c7d55f2cace05b02a0476da067dad7a45fd9f2bef72ea37f7765a1` |
+| `engineer` | `sha256:e51f882f262b4a8fbf6e33ce069a0af2f1f6932d9ebfb24ac0baa34787263657` |
+| `editor` | `sha256:e16d68d4eecd237c3f1f03ee8ed6d3b2b8bf42fdb4b4872482a0a6fa70c24cc0` |
+
+Đang dùng: `pi-runner-statefulset.yaml` (production) → `engineer`;
+`pi-runner.yaml` (Deployment đơn lẻ) → `orchestrator`.
+
+### Rollback = pin lại digest cũ
+
+Ghi lại digest đang chạy **trước** khi đổi, rồi rollback bằng cách pin lại đúng
+digest đó (image cũ vẫn nằm trong registry, digest bất biến):
+
+```bash
+# digest đang chạy, trước khi đổi
+kubectl -n multica get pod -l app.kubernetes.io/name=multica-agent \
+  -o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{.status.containerStatuses[0].imageID}{"\n"}{end}'
+
+# rollback: sửa `image:` về `pi@sha256:<digest cũ>` trong manifest rồi áp lại
+kubectl -n multica apply -f deploy/k8s/pi-runner-statefulset.yaml
+kubectl -n multica rollout status statefulset/multica-agent
+```
+
+Digest trước HYP-457 (image cũ, có **đủ** mọi tool — dùng khi variant mới thiếu
+thứ gì): `sha256:46e0aa592a1eaa8eaf96cd3141964909cf6aa0e4ea4d7199e49c4f8b4342df38`
+(tag `pi:sha-4ad522e`).
 
 ## 6. Apply and verify
 
