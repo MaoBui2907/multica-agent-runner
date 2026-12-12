@@ -107,9 +107,17 @@ new_case() {
   # Mọi case đều trỏ env file về temp: nếu không, test sẽ đọc
   # /run/secrets/env/runner.env thật của host. Case nào cần file thì tự tạo.
   CASE_ENV_FILE="$CASE_DIR/runner.env"
+  CASE_VARIANT_CONF="$CASE_DIR/variant.conf"
   mkdir -p "$CASE_DIR/home" "$CASE_DIR/ws"
   : > "$CASE_ARGV"
-  # Chỉ bốn hằng số đường dẫn; phần logic giữ nguyên byte-for-byte.
+  # variant.conf mặc định (HYP-456): variant hợp lệ, không đòi tool nào, không cấm
+  # tool nào — để các case cũ chỉ kiểm đúng thứ chúng định kiểm. Case nào cần
+  # required/guarded thì tự ghi đè.
+  # `required` phải có ít nhất tool luôn có trong PATH stub (pi/pi-bolt/multica/git):
+  # variant.conf thật của image KHÔNG bao giờ để trống (entrypoint coi đó là image
+  # hỏng), nên fixture mặc định cũng không được trống.
+  printf '%s\n' 'variant=orchestrator' 'required=pi pi-bolt multica git' 'guarded=' > "$CASE_VARIANT_CONF"
+  # Chỉ năm hằng số đường dẫn; phần logic giữ nguyên byte-for-byte.
   sed \
     -e "s|^PAT_FILE=.*|PAT_FILE=$CASE_DIR/multica-pat|" \
     -e "s|^GH_TOKEN_FILE=.*|GH_TOKEN_FILE=$CASE_DIR/github-token|" \
@@ -117,13 +125,17 @@ new_case() {
     -e "s|^RUNNER_ENV_FILE=.*|RUNNER_ENV_FILE=$CASE_ENV_FILE|" \
     -e "s|^PI_MODELS_DIR=.*|PI_MODELS_DIR=$CASE_DIR/pi-models|" \
     -e "s|^PI_EXTENSIONS_SRC=.*|PI_EXTENSIONS_SRC=$CASE_DIR/image-pi-extensions|" \
+    -e "s|^RUNNER_VARIANT_CONF=.*|RUNNER_VARIANT_CONF=$CASE_VARIANT_CONF|" \
     "$ENTRYPOINT" > "$CASE_DIR/entrypoint.sh"
   chmod +x "$CASE_DIR/entrypoint.sh"
-  # Bắt buộc: bốn hằng số đường dẫn phải thực sự trỏ vào temp trước khi chạy case.
+  # Bắt buộc: năm hằng số đường dẫn phải thực sự trỏ vào temp trước khi chạy case.
   rewrite_ok "PAT_FILE=$CASE_DIR/multica-pat"
   rewrite_ok "GH_TOKEN_FILE=$CASE_DIR/github-token"
   rewrite_ok "WS_ROOT=$CASE_DIR/ws"
   rewrite_ok "RUNNER_ENV_FILE=$CASE_ENV_FILE"
+  # HYP-456: variant.conf là ĐỌC, nhưng không rewrite được thì case chạy với file
+  # của image thật (nếu có) ⇒ kết quả test phụ thuộc máy. Bắt buộc.
+  rewrite_ok "RUNNER_VARIANT_CONF=$CASE_VARIANT_CONF"
   # PI_MODELS_DIR (HYP-320) là đường dẫn ĐỌC, không phải secret ⇒ rewrite mềm:
   # bản entrypoint trước HYP-320 không có hằng này, và khi đó các case models
   # phải FAIL (đúng mục đích "đỏ trước khi fix") chứ không nên giết cả file test.
@@ -911,9 +923,162 @@ else
 fi
 
 
+# ── Case 16 (HYP-456): variant khai tool bắt buộc mà image thiếu → FATAL ──
+# Đây là lỗi mà "gặp vấn đề thì sửa sau" KHÔNG được phép im lặng: agent chạy
+# trên image thiếu tool sẽ trả lời sai thay vì báo lỗi. Message phải có TÊN TOOL
+# và TÊN VARIANT để người vận hành biết sửa gì.
+new_case variant-required-missing
+printf '%s\n' 'variant=orchestrator' 'required=pi cargo' 'guarded=' > "$CASE_VARIANT_CONF"
+printf 'dummy-pat-not-a-secret\n' > "$CASE_DIR/multica-pat"
+rc=0
+run_case MULTICA_SERVER_URL=https://stub.invalid || rc=$?
+if [ "$rc" -eq 0 ]; then
+  bad "case16 thiếu tool bắt buộc: entrypoint exit 0 (phải chết ngay)"
+elif grep -qF 'thiếu tool bắt buộc: cargo' "$CASE_DIR/err.log" \
+   && grep -qF 'RUNNER_VARIANT=orchestrator' "$CASE_DIR/err.log"; then
+  ok "case16 thiếu tool bắt buộc: FATAL nêu tên tool (cargo) + tên variant (orchestrator)"
+else
+  bad "case16 thiếu tool bắt buộc: message thiếu tên tool/variant ('$(tail -3 "$CASE_DIR/err.log" | tr '\n' ' ')')"
+fi
+if grep -q 'daemon start' "$CASE_ARGV"; then
+  bad "case16 vẫn start daemon dù image thiếu tool bắt buộc"
+else
+  ok "case16 không start daemon khi image thiếu tool bắt buộc"
+fi
+if grep -qF 'RUNNER_VARIANT=orchestrator' "$CASE_DIR/out.log"; then
+  ok "case16 RUNNER_VARIANT vẫn được in ra trong log khởi động (trước khi chết)"
+else
+  bad "case16 log khởi động không in RUNNER_VARIANT"
+fi
+
+# ── Case 17: đủ tool bắt buộc → start bình thường (kiểm không từ chối oan) ──
+new_case variant-required-present
+printf '%s\n' 'variant=engineer' 'required=pi pi-bolt multica git' 'guarded=' > "$CASE_VARIANT_CONF"
+printf 'dummy-pat-not-a-secret\n' > "$CASE_DIR/multica-pat"
+rc=0
+run_case MULTICA_SERVER_URL=https://stub.invalid || rc=$?
+if [ "$rc" -eq 0 ] && grep -qF "starting daemon" "$CASE_DIR/out.log"; then
+  ok "case17 đủ tool bắt buộc: exit 0 + tới daemon start (check không từ chối oan)"
+else
+  bad "case17 đủ tool bắt buộc: exit $rc (err: $(tail -2 "$CASE_DIR/err.log" | tr '\n' ' '))"
+fi
+
+# ── Case 18: RUNNER_VARIANT lệch image (pin nhầm digest) → FATAL ──────────
+# Đây là hệ quả thật của việc deploy pin digest: tag đúng, digest sai ⇒ pod chạy
+# image của variant khác. Phải dừng, không được "cứ chạy rồi xem".
+new_case variant-mismatch
+printf '%s\n' 'variant=editor' 'required=' 'guarded=' > "$CASE_VARIANT_CONF"
+rc=0
+run_case MULTICA_SERVER_URL=https://stub.invalid RUNNER_VARIANT=orchestrator || rc=$?
+if [ "$rc" -ne 0 ] && grep -qF "image này là variant 'editor'" "$CASE_DIR/err.log"; then
+  ok "case18 RUNNER_VARIANT lệch image: FATAL nêu cả hai variant"
+else
+  bad "case18 RUNNER_VARIANT lệch image: exit $rc, không thấy 'image này là variant' (err: $(tail -2 "$CASE_DIR/err.log" | tr '\n' ' '))"
+fi
+
+# ── Case 19: tên variant lạ trong variant.conf → FATAL ────────────────
+new_case variant-unknown
+printf '%s\n' 'variant=god-mode' 'required=' 'guarded=' > "$CASE_VARIANT_CONF"
+rc=0
+run_case MULTICA_SERVER_URL=https://stub.invalid || rc=$?
+if [ "$rc" -ne 0 ] && grep -qF "không hợp lệ" "$CASE_DIR/err.log"; then
+  ok "case19 variant lạ: FATAL (không đoán variant)"
+else
+  bad "case19 variant lạ: exit $rc, không thấy 'không hợp lệ'"
+fi
+
+# ── Case 20: không có variant.conf → FATAL, không đoán ────────────────
+new_case variant-conf-missing
+rm -f "$CASE_VARIANT_CONF"
+rc=0
+run_case MULTICA_SERVER_URL=https://stub.invalid || rc=$?
+if [ "$rc" -ne 0 ] && grep -qF "không đọc được $CASE_VARIANT_CONF" "$CASE_DIR/err.log"; then
+  ok "case20 thiếu variant.conf: FATAL (image không phải build từ Dockerfile variant)"
+else
+  bad "case20 thiếu variant.conf: exit $rc, không thấy 'không đọc được'"
+fi
+
+# ── Case 21 (AC4): gọi tool BỊ CẤM ⇒ exit 127 + tên tool + tên variant ────
+# Guard là symlink `<tool>` → variant-guard, đứng sau gate-bin/rust-bin trên
+# PATH. Đây là phép thử THẬT của cơ chế: chạy đúng file sắp được COPY vào image.
+new_case variant-guard
+GUARD_DIR="$CASE_DIR/guard"
+mkdir -p "$GUARD_DIR"
+cp "$REPO_ROOT/runners/pi/variant-guard" "$GUARD_DIR/variant-guard"
+chmod +x "$GUARD_DIR/variant-guard"
+printf '%s\n' 'variant=orchestrator' 'required=' 'guarded=cargo playwright tts' > "$CASE_VARIANT_CONF"
+for guarded_tool in cargo playwright tts; do
+  ln -sfn "$GUARD_DIR/variant-guard" "$GUARD_DIR/$guarded_tool"
+  guard_rc=0
+  guard_err=$(RUNNER_VARIANT_CONF="$CASE_VARIANT_CONF" "$GUARD_DIR/$guarded_tool" --version 2>&1 >/dev/null) || guard_rc=$?
+  if [ "$guard_rc" -ne 0 ] \
+     && grep -qF "'$guarded_tool'" <<<"$guard_err" \
+     && grep -qF 'RUNNER_VARIANT=orchestrator' <<<"$guard_err"; then
+    ok "case21 orchestrator gọi $guarded_tool: exit $guard_rc + nêu tên tool + tên variant"
+  else
+    bad "case21 orchestrator gọi $guarded_tool: exit $guard_rc, message thiếu tên tool/variant ('$guard_err')"
+  fi
+done
+# Exit 127 chứ không phải 0/1: cùng mã với "command not found", để script gọi nó
+# vẫn phân biệt được "tool không tồn tại" với "tool chạy và lỗi".
+guard_rc=0
+RUNNER_VARIANT_CONF="$CASE_VARIANT_CONF" "$GUARD_DIR/cargo" >/dev/null 2>&1 || guard_rc=$?
+if [ "$guard_rc" -eq 127 ]; then
+  ok "case21 guard exit 127 (đúng mã 'command not found', không phải 1)"
+else
+  bad "case21 guard exit $guard_rc, cần 127"
+fi
+
+# ── Case 22: Dockerfile thật sự có 3 target + khối cắt tool (guard TĨNH) ──
+# Không cần docker: một Dockerfile bị sửa thành image một-khối (mất target) thì
+# `docker build --target engineer` đỏ ngay ở CI, sau ~1 phút build — nhưng phải
+# đỏ ngay ở đây, trước khi build.
+DK="$REPO_ROOT/runners/pi/Dockerfile"
+for variant_name in orchestrator engineer editor; do
+  if grep -qxF "FROM base AS $variant_name" "$DK"; then
+    ok "case22 Dockerfile có target '$variant_name' (FROM base AS $variant_name)"
+  else
+    bad "case22 Dockerfile thiếu target '$variant_name'"
+  fi
+done
+if grep -qF -- '--only-shell chromium' "$DK"; then
+  ok "case22 Dockerfile cài Chromium headless shell (--only-shell), không phải headed"
+else
+  bad "case22 Dockerfile không dùng --only-shell ⇒ 414 MiB headed chromium quay lại"
+fi
+if grep -qF '"rust-src ' "$DK"; then
+  bad "case22 Dockerfile vẫn cài rust-src (83 MiB đã chốt bỏ ở HYP-456)"
+else
+  ok "case22 Dockerfile không cài rust-src"
+fi
+if grep -qE '^COPY --chmod=0755 variant-guard' "$DK"; then
+  ok "case22 Dockerfile COPY variant-guard vào image (fail-closed khi gọi tool bị cấm)"
+else
+  bad "case22 Dockerfile không COPY variant-guard ⇒ tool bị cấm chỉ 'not found' trần"
+fi
+# Base KHÔNG được cài lại khối đã cắt: một dòng apt sót lại là 100+ MiB quay lại
+# cho cả 3 variant (mỗi stage kế thừa base).
+BASE_APT=$(sed -n '/^FROM node:22-bookworm-slim AS base$/,/^FROM base AS engineer$/p' "$DK" | grep -A3 'apt-get install' | tr -d '\\')
+if grep -qE '(^|[[:space:]])(g\+\+|make|pkg-config|python3-pip|git-lfs|gdb|ffmpeg)([[:space:]]|$)' <<<"$BASE_APT"; then
+  bad "case22 apt của base vẫn cài tool đã chốt cắt (g++/make/pkg-config/python3-pip/git-lfs/gdb/ffmpeg) — sẽ có mặt ở CẢ 3 variant"
+else
+  ok "case22 apt của base không còn tool đã cắt khỏi orchestrator"
+fi
+
+# ── Case 23: entrypoint kiểm variant TRƯỚC khi làm gì khác ──────────
+# Nếu khối variant bị di chuyển xuống dưới, container sẽ login multica / tạo thư
+# mục trên PVC rồi mới chết vì thiếu tool ⇒ đúng thứ "ồn ào nhưng muộn" cần tránh.
+variant_line=$(grep -n '^RUNNER_VARIANT_CONF=' "$REPO_ROOT/runners/pi/entrypoint.sh" | cut -d: -f1 | head -n1)
+section_0a=$(grep -n '^# ── 0a. Env file' "$REPO_ROOT/runners/pi/entrypoint.sh" | cut -d: -f1 | head -n1)
+if [ -n "$variant_line" ] && [ -n "$section_0a" ] && [ "$variant_line" -lt "$section_0a" ]; then
+  ok "case23 entrypoint kiểm variant trước khi đọc env file / login multica"
+else
+  bad "case23 khối variant không nằm trước §0a (variant_line=$variant_line, 0a=$section_0a)"
+fi
+
 echo
 if [ "$FAILS" -ne 0 ]; then
   echo "RESULT: FAIL ($FAILS assertion(s) failed)" >&2
   exit 1
 fi
-echo "RESULT: PASS (9 behaviour/env-file cases + 4 preflight directory cases + 1 probe-collision case + 2 pi-models cases + 9 classifier-extension cases)"
+echo "RESULT: PASS (9 behaviour/env-file cases + 4 preflight directory cases + 1 probe-collision case + 2 pi-models cases + 9 classifier-extension cases + 8 variant cases)"

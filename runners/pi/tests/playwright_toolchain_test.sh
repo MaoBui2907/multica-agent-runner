@@ -82,6 +82,13 @@ else
 fi
 # Playwright CLI KHÔNG được bị gate nuốt: gate chỉ dành cho build nặng
 # (npm/npx/cargo/ffmpeg…), còn một lần launch browser là thao tác của agent.
+# HYP-456: runner chỉ chạy headless nên image chỉ được cài headless shell
+# (`--only-shell`) — bản headed nặng thêm ~414 MiB và không ai dùng.
+if grep -qF -- '--only-shell chromium' "$DOCKERFILE"; then
+  static_ok "Dockerfile: cài chromium bằng --only-shell (không tải bản headed)"
+else
+  static_bad "Dockerfile: thiếu '--only-shell' ⇒ 414 MiB headed chromium quay lại image"
+fi
 if grep -qE 'gate-bin/playwright' "$DOCKERFILE"; then
   static_bad "Dockerfile: có gate-bin/playwright — browser launch không phải heavy build, gate sẽ làm agent xếp hàng sau npm install"
 else
@@ -136,6 +143,19 @@ if [ -d "${PLAYWRIGHT_BROWSERS_PATH:-/nonexistent}" ]; then
 else
   printf 'browsers_dir=0\n'
 fi
+# HYP-456: `chromium.executablePath()` trả đường dẫn build HEADED, thứ cố ý không
+# còn trong image. Fact đúng là headless shell:
+# `set -u` ở đây: variant KHÔNG có Playwright thì biến này chưa được set, dùng
+# "$PLAYWRIGHT_BROWSERS_PATH" trực tiếp sẽ giết probe (=> "docker run thất bại",
+# đúng lỗi CI run 48732100919 ở step control trên orchestrator).
+PWB="${PLAYWRIGHT_BROWSERS_PATH:-/nonexistent}"
+printf 'headless_shell_dirs=%s\n' "$(find "$PWB" -maxdepth 1 -name 'chromium_headless_shell-*' -type d 2>/dev/null | wc -l)"
+printf 'headed_dirs=%s\n' "$(find "$PWB" -maxdepth 1 -name 'chromium-[0-9]*' -type d 2>/dev/null | wc -l)"
+headless_exec=no
+if [ -n "$(find "$PWB" -maxdepth 3 -type f \( -name 'chrome-headless-shell' -o -name 'headless_shell' \) -perm -u+x -print -quit 2>/dev/null)" ]; then
+  headless_exec=yes
+fi
+printf 'headless_shell_exec=%s\n' "$headless_exec"
 if [ -e "$HOME/.cache/ms-playwright" ]; then
   printf 'home_cache=1\n'
 else
@@ -162,15 +182,8 @@ const firstLine = (e) => String((e && e.message) || e).split('\n')[0].slice(0, 1
   } catch (e) {
     out('pkg_version', '');
   }
-  let exe = '';
-  try {
-    exe = pw.chromium.executablePath();
-  } catch (e) {
-    out('exe_err', firstLine(e));
-  }
-  out('exe_path', exe);
-  out('exe_exists', exe && require('fs').existsSync(exe) ? '1' : '0');
-
+  // KHÔNG dùng chromium.executablePath(): nó trả build headed (HYP-456 bỏ).
+  // Bằng chứng thật là launch bên dưới — nó resolve đúng headless shell.
   let browser;
   try {
     browser = await pw.chromium.launch({
@@ -238,7 +251,8 @@ check "PLAYWRIGHT_BROWSERS_PATH đúng và ngoài \$HOME"   "$(field browsers_pa
 check "thư mục browser tồn tại trong image"            "$(field browsers_dir)" "1"
 check "require('playwright') được từ thư mục bất kỳ"   "$(field require_rc)"  "0"
 check "package version = pin"                          "$(field pkg_version)" "$PIN"
-check "chromium executablePath tồn tại"                "$(field exe_exists)"  "1"
+check "headless shell có trong image (thay headed)"    "$(field headless_shell_dirs)" "1"
+check "headless shell binary chạy được (+x)"           "$(field headless_shell_exec)" "yes"
 check "launch chromium headless (không mạng)"          "$(field launch_rc)"   "0"
 check "page.title() trả đúng nội dung"                 "$(field title)"       "hyp426"
 
@@ -259,6 +273,11 @@ fi
 # ── 4. Phép thử chỉ có nghĩa ở mode `present` ──────────────────────────────
 if [ "$MODE" = "present" ]; then
   check "không có browser cache ngầm trong \$HOME" "$(field home_cache)" "0"
+  # Chỉ ở mode present: trên image KHÔNG có Playwright thì "headed_dirs = 0" đúng
+  # một cách tầm thường ⇒ đưa vào bộ đếm của control sẽ làm control đỏ oan (đúng
+  # lỗi đã gặp ở CI run 48732100919). Ở đây nó mới là bằng chứng `--only-shell`
+  # thật sự bỏ build headed.
+  check "KHÔNG có build chromium HEADED (--only-shell)" "$(field headed_dirs)" "0"
   check "NODE_PATH trỏ global node_modules"        "$(field node_path_env)" "/usr/local/lib/node_modules"
 fi
 

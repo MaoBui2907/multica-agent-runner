@@ -1,0 +1,30 @@
+#!/bin/sh
+# variant-guard — chạy khi agent gọi một tool KHÔNG có trong RUNNER_VARIANT này.
+#
+# Image runner có 3 variant (HYP-456): orchestrator / engineer / editor. Tool nào
+# bị bỏ khỏi variant thì KHÔNG được "im lặng không tồn tại": một `command not
+# found` trần dễ bị agent đọc thành "chưa cài, thử lại sau" rồi trả lời sai. Mỗi
+# tool bị bỏ có một symlink `<tool>` → file này trong
+# /usr/local/lib/pi-runner/variant-guard.d; gọi nó sẽ in TÊN TOOL + TÊN VARIANT
+# rồi exit 127 (đúng mã "command not found", để script gọi nó vẫn xử lý được).
+#
+# Nguồn sự thật của variant: /usr/local/lib/pi-runner/variant.conf (sinh lúc build
+# từ runners/pi/Dockerfile). Không đọc được file ⇒ vẫn báo lỗi (không đoán variant).
+set -u
+
+tool=${0##*/}
+conf=${RUNNER_VARIANT_CONF:-/usr/local/lib/pi-runner/variant.conf}
+
+variant=${RUNNER_VARIANT:-}
+if [ -z "$variant" ] && [ -r "$conf" ]; then
+  variant=$(sed -n 's/^variant=//p' "$conf" 2>/dev/null | head -n 1)
+fi
+variant=${variant:-unknown}
+
+{
+  echo "[runner] FATAL: tool '$tool' không có trên RUNNER_VARIANT=$variant"
+  echo "[runner] variant này cố ý bỏ '$tool' để giảm size image (HYP-456)."
+  echo "[runner] dùng variant có tool đó (xem bảng variant trong runners/pi/Dockerfile),"
+  echo "[runner] hoặc cài riêng trong task — đừng giả định tool có mặt rồi trả lời sai."
+} >&2
+exit 127

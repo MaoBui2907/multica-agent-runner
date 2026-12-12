@@ -40,9 +40,9 @@ arch_block() { # arch_block <amd64|arm64>
 sha_for() { # sha_for <block> <SHA_KEY>
   printf '%s\n' "$1" | sed -n "s/.*$2=\([0-9a-f]\{64\}\).*/\1/p" | head -n 1
 }
-# rust-src là component arch-independent: một dòng, nằm ngoài case.
-SHA_SRC=$(sed -n 's/.*SHA_RUST_SRC=\([0-9a-f]\{64\}\).*/\1/p' "$DOCKERFILE" | head -n 1)
-[ -n "$SHA_SRC" ] || { echo "Dockerfile thiếu SHA_RUST_SRC" >&2; exit 1; }
+# HYP-456: rust-src KHÔNG còn được cài (83 MiB, chỉ dùng cho `-Z build-std` /
+# rust-analyzer) nên không còn SHA_RUST_SRC để kiểm. Danh sách component kiểm
+# được giữ đúng bằng danh sách trong Dockerfile `for spec in …`.
 
 DIST="https://static.rust-lang.org/dist/$DATE"
 WORK=$(mktemp -d)
@@ -76,16 +76,6 @@ for arch in $ARCHES; do
       fails=$((fails + 1))
     fi
   done
-  # rust-src: một file cho mọi arch, chỉ kiểm một lần mỗi arch được yêu cầu
-  file="rust-src-$VER.tar.xz"
-  total=$((total + 1))
-  [ -s "$WORK/$file" ] || curl -fsSL -o "$WORK/$file" "$DIST/$file"
-  if echo "$SHA_SRC  $WORK/$file" | sha256sum -c - >/dev/null 2>&1; then
-    echo "PASS  $arch: $file (arch-independent)"; ok=$((ok + 1))
-  else
-    echo "FAIL  $arch: $file — sha256 không khớp SHA_RUST_SRC" >&2
-    fails=$((fails + 1))
-  fi
 done
 
 echo
